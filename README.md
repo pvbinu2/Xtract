@@ -311,7 +311,7 @@ An optional second argument sets the blob name. Uploading directly through Stora
 
 ### Production messaging infrastructure
 
-Deploy `infra/messaging.bicep` into the resource group containing the existing storage account. Supply the storage account name, globally unique Service Bus namespace name, and the API and Function App managed-identity principal IDs. The module creates a Premium namespace, six queues, managed-identity RBAC, an Event Grid system topic filtered to committed blobs in the `trigger` container, and dead-letter storage.
+Deploy `infra/messaging.bicep` into the resource group containing the existing storage account. Supply the storage account name, globally unique Service Bus namespace name, and the API and Function App managed-identity principal IDs. The module creates the required `trigger`, `processing`, `train`, and `eventgrid-deadletter` blob containers with public access disabled, a Premium namespace, seven queues, managed-identity RBAC, and an Event Grid system topic filtered to committed blobs in the `trigger` container. It also grants the Function App identity the storage roles required for identity-based host storage and the blob trigger; Storage Account Contributor includes access to account keys.
 
 Set `AZURE_USE_MANAGED_IDENTITY=true`, `AZURE_STORAGE_ACCOUNT_NAME=<storage-account>`, and `SERVICE_BUS_FULLY_QUALIFIED_NAMESPACE=<namespace>.servicebus.windows.net` on both the API and Function App. For a user-assigned identity, also set `AZURE_CLIENT_ID` to its client ID; omit it for a system-assigned identity. The identity needs Blob Storage and Service Bus data-plane roles.
 
