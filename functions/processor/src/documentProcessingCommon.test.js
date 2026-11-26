@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { recordDocumentProcessingError, transitionDocumentStatus } = require('./documentProcessingCommon');
+const { extractedDataUpdate, readExtractedData, recordDocumentProcessingError, transitionDocumentStatus } = require('./documentProcessingCommon');
 
 test('guarded transition atomically updates status and unsets fields', async () => {
   const calls = [];
@@ -52,4 +52,17 @@ test('does not apply an uncaught chunk error to a different extraction attempt',
   );
   assert.equal(recorded, false);
   assert.equal(updates, 0);
+});
+
+test('preserves table context provenance in plain and encrypted extracted data', () => {
+  const data = [{
+    key: 'transactions', label: 'Transactions', type: 'table', value: [{ client: 'ACME' }],
+    contextEvidence: [{ columnKey: 'client', value: 'ACME', evidence: { start: 0, end: 12, quote: 'Client: ACME' }, rowIndexes: [0] }],
+  }];
+  const configuration = { databaseEncryptionEnabled: true, databaseDataEncryptionKey: require('crypto').randomBytes(32).toString('base64') };
+  for (const enabled of [false, true]) {
+    const document = { _id: 'document', encryptionPolicy: { databaseEncryptionEnabled: enabled } };
+    const update = extractedDataUpdate(document, data, configuration);
+    assert.deepEqual(readExtractedData({ ...document, ...update.$set }, configuration), data);
+  }
 });

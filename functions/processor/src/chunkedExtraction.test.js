@@ -171,6 +171,155 @@ test('supplies a Markdown table header to continuation chunks', async () => {
   assert.ok(continuations.every((header) => header === '| Description | Amount |\n| --- | --- |'));
 });
 
+test('fills later table rows from evidenced first-chunk context and preserves row evidence', async () => {
+  const firstLine = 'Client: ACME\n';
+  const text = `${firstLine}${'x'.repeat(4000 - firstLine.length - 1)}\n${'y'.repeat(3999)}\nROW 1\nROW 2`;
+  const field = {
+    key: 'transactions', label: 'Transactions', type: 'table',
+    columns: [{ key: 'client', label: 'Client' }, { key: 'transaction', label: 'Transaction' }],
+  };
+  const contextChunks = [];
+  const result = await extractChunkedDocument({
+    text, fields: [field], createIndex: fakeIndex([2]).create,
+    extractChunk: async (_, chunk) => ({
+      value: chunk.index === 2 ? [
+        { value: { client: '', transaction: '1' }, evidence: 'ROW 1' },
+        { value: { client: 'ACME', transaction: '2' }, evidence: 'ROW 2' },
+      ] : [],
+      metrics,
+    }),
+    extractTableContext: async (_, columns, chunk) => {
+      contextChunks.push(chunk.index);
+      assert.deepEqual(columns.map((column) => column.key), ['client']);
+      return {
+        candidates: chunk.index === 0 ? [{ key: 'client', value: 'ACME', evidence: 'Client: ACME' }] : [],
+        metrics,
+      };
+    },
+  });
+  assert.deepEqual(contextChunks, [0, 1, 2]);
+  assert.deepEqual(result.values[0].value, [
+    { client: 'ACME', transaction: '1' },
+    { client: 'ACME', transaction: '2' },
+  ]);
+  assert.deepEqual(result.values[0].sourceEvidence.map((item) => item.quote), ['ROW 1', 'ROW 2']);
+  assert.deepEqual(result.values[0].contextEvidence, [{
+    columnKey: 'client', value: 'ACME',
+    evidence: { start: 0, end: 12, quote: 'Client: ACME' }, rowIndexes: [0],
+  }]);
+  assert.equal(result.metrics.inputTokens, 5);
+});
+
+test('leaves cells blank when document context or row values conflict', async () => {
+  const field = { key: 'transactions', label: 'Transactions', type: 'table', columns: [{ key: 'client', label: 'Client' }] };
+  for (const [contextCandidates, rowValue] of [
+    [[{ key: 'client', value: 'ACME', evidence: 'Client: ACME' }, { key: 'client', value: 'OTHER', evidence: 'Client: OTHER' }], ''],
+    [[{ key: 'client', value: 'ACME', evidence: 'Client: ACME' }], 'OTHER'],
+    [[], ''],
+  ]) {
+    const result = await extractChunkedDocument({
+      text: 'Client: ACME\nClient: OTHER\nROW 1\nROW 2', fields: [field], createIndex: fakeIndex([0]).create,
+      extractChunk: async () => ({
+        value: [{ value: { client: '' }, evidence: 'ROW 1' }, { value: { client: rowValue }, evidence: 'ROW 2' }], metrics,
+      }),
+      extractTableContext: async () => ({ candidates: contextCandidates, metrics }),
+    });
+    assert.equal(result.values[0].value[0].client, '');
+    assert.equal(result.values[0].value[1].client, rowValue);
+    assert.equal(result.values[0].contextEvidence, undefined);
+  }
+});
+
+test('accepts a labeled exact quote within a longer source line', async () => {
+  const field = { key: 'transactions', label: 'Transactions', type: 'table', columns: [{ key: 'client', label: 'Client' }] };
+  const text = 'Client: ACME    Date: 2026-01-01\nROW';
+  const result = await extractChunkedDocument({
+    text, fields: [field], createIndex: fakeIndex([0]).create,
+    extractChunk: async () => ({ value: [{ value: { client: '' }, evidence: 'ROW' }], metrics }),
+    extractTableContext: async () => ({ candidates: [{ key: 'client', value: 'ACME', evidence: 'Client: ACME' }], metrics }),
+  });
+  assert.equal(result.values[0].value[0].client, 'ACME');
+  const evidence = result.values[0].contextEvidence[0].evidence;
+  assert.equal(text.slice(evidence.start, evidence.end), 'Client: ACME');
+});
+
+test('rejects invalid table context evidence and keys', async () => {
+  const field = { key: 'transactions', label: 'Transactions', type: 'table', columns: [{ key: 'client', label: 'Client' }] };
+  for (const candidate of [
+    { key: 'client', value: 'ACME', evidence: 'Client: invented ACME' },
+    { key: 'client', value: 'OTHER', evidence: 'Client: ACME' },
+    { key: 'client', value: 'ACME', evidence: '| ACME |' },
+    { key: 'client', value: 'ACME', evidence: 'ACME' },
+    { key: 'client', value: 'ACME', evidence: 'Client: ACME\n| ACME |' },
+    { key: 'unknown', value: 'ACME', evidence: 'Client: ACME' },
+  ]) {
+    await assert.rejects(extractChunkedDocument({
+      text: 'Client: ACME\n| ACME |\nROW', fields: [field], createIndex: fakeIndex([0]).create,
+      extractChunk: async () => ({ value: [{ value: { client: '' }, evidence: 'ROW' }], metrics }),
+      extractTableContext: async () => ({ candidates: [candidate], metrics }),
+    }), /table context|not found/);
+  }
+});
+
+test('rejects partial quotes taken from table rows', async () => {
+  await assert.rejects(extractChunkedDocument({
+    text: '| Client: ACME | trade |\nROW',
+    fields: [{ key: 'transactions', label: 'Transactions', type: 'table', columns: [{ key: 'client', label: 'Client' }] }],
+    createIndex: fakeIndex([0]).create,
+    extractChunk: async () => ({ value: [{ value: { client: '' }, evidence: 'ROW' }], metrics }),
+    extractTableContext: async () => ({ candidates: [{ key: 'client', value: 'ACME', evidence: 'Client: ACME' }], metrics }),
+  }), /evidence must not be a table row/);
+});
+
+test('preserves non-empty false and zero cells without a context request', async () => {
+  let active = 0;
+  let peak = 0;
+  const result = await extractChunkedDocument({
+    text: `Enabled: false\nCount: 0\n${'x'.repeat(8000)}`,
+    fields: [{
+      key: 'items', label: 'Items', type: 'table',
+      columns: [{ key: 'enabled', label: 'Enabled' }, { key: 'count', label: 'Count' }],
+    }],
+    batchSize: 2,
+    createIndex: fakeIndex([0, 2]).create,
+    extractChunk: async (_, chunk) => ({
+      value: chunk.index === 0 ? [{ value: { enabled: false, count: 0 }, evidence: 'Count: 0' }] : [], metrics,
+    }),
+    extractTableContext: async () => {
+      active += 1;
+      peak = Math.max(peak, active);
+      await new Promise((resolve) => setTimeout(resolve, 2));
+      active -= 1;
+      return { candidates: [], metrics };
+    },
+  });
+  assert.deepEqual(result.values[0].value, [{ enabled: false, count: 0 }]);
+  assert.equal(peak, 0);
+});
+
+test('limits concurrent table context requests', async () => {
+  let active = 0;
+  let peak = 0;
+  const result = await extractChunkedDocument({
+    text: 'x'.repeat(12000),
+    fields: [{ key: 'items', label: 'Items', type: 'table', columns: [{ key: 'client', label: 'Client' }] }],
+    batchSize: 2,
+    createIndex: fakeIndex([0, 2]).create,
+    extractChunk: async (_, chunk) => ({
+      value: chunk.index === 0 ? [{ value: { client: '' }, evidence: 'x' }] : [], metrics,
+    }),
+    extractTableContext: async () => {
+      active += 1;
+      peak = Math.max(peak, active);
+      await new Promise((resolve) => setTimeout(resolve, 2));
+      active -= 1;
+      return { candidates: [], metrics };
+    },
+  });
+  assert.equal(peak, 2);
+  assert.equal(result.metrics.inputTokens, 6);
+});
+
 test('fails visibly rather than splitting an oversized Markdown table row', async () => {
   await assert.rejects(extractChunkedDocument({
     text: `| ${'a'.repeat(4000)} |`, fields: [{ key: 'items', label: 'Items', type: 'table' }],

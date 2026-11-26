@@ -43,6 +43,12 @@ export type ExtractedValue = {
   confidence?: number;
   needsReview?: boolean;
   sourceEvidence?: Array<{ start: number; end: number; quote: string }>;
+  contextEvidence?: Array<{
+    columnKey: string;
+    value: string | number | boolean;
+    evidence: { start: number; end: number; quote: string };
+    rowIndexes: number[];
+  }>;
   reviewCandidates?: Array<{
     value: unknown;
     confidence?: number;

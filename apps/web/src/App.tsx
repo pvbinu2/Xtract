@@ -7821,6 +7821,8 @@ function ValidationScreen({
       confidence: 1,
       boundingBoxes: tableEditBoundingBoxes,
       cellReferences: tableEditCellReferences,
+      sourceEvidence: [],
+      contextEvidence: [],
     };
     await persistExtractedData(next);
   }

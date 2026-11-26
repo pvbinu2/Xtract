@@ -28,7 +28,9 @@ test('routes large prepared text through the separate chunk worker', async () =>
     extractDocumentContent: async () => { reextractions += 1; return { text }; },
   });
   let embeddingFails = false;
+  let embeddingCalls = 0;
   stub('./classifier', { embedText: async () => {
+    embeddingCalls += 1;
     if (embeddingFails) throw new Error('Embedding service unavailable');
     return {
       embedding: [1, 0],
@@ -118,7 +120,8 @@ test('routes large prepared text through the separate chunk worker', async () =>
     const outputs = new Map();
     const errors = [];
     const logs = [];
-    const context = { extraOutputs: outputs, warn: () => {}, info: (message) => logs.push(message), error: (message) => errors.push(message) };
+    const warnings = [];
+    const context = { extraOutputs: outputs, warn: (message) => warnings.push(message), info: (message) => logs.push(message), error: (message) => errors.push(message) };
     await registrations.get('extractDocument').handler({ documentId: String(document._id) }, context);
     assert.equal(outputs.size, 1);
     const [binding, message] = [...outputs.entries()][0];
@@ -190,6 +193,66 @@ test('routes large prepared text through the separate chunk worker', async () =>
     assert.equal(reextractions, 2);
     assert.ok(verificationLengths.length > 0);
     assert.ok(verificationLengths.every((length) => length < 10000));
+
+    document.status = 'classification_completed';
+    document.chunkExtractionAttemptId = undefined;
+    document.textArtifactComplete = true;
+    documentType.fields = [{
+      key: 'transactions', label: 'Transactions', type: 'table', selected: true,
+      columns: [{ key: 'client', label: 'Client', type: 'string' }, { key: 'trade', label: 'Trade', type: 'string' }],
+    }];
+    const firstLine = 'Client: ACME   Trade date: 2026\n';
+    text = `${firstLine}${'x'.repeat(4000 - firstLine.length - 1)}\nTrade: BUY`;
+    let contextAttempts = 0;
+    let totalCalls = 0;
+    let rejectContext = false;
+    embeddingCalls = 0;
+    global.fetch = async (_, options) => {
+      totalCalls += 1;
+      const prompt = JSON.parse(options.body).messages[0].content;
+      const target = prompt.split('Target chunk:\n').at(-1);
+      let value;
+      if (prompt.includes('Find document-wide facts')) {
+        if (target.includes('Client: ACME')) {
+          contextAttempts += 1;
+          value = { candidates: [{ key: 'client', value: 'ACME', evidence: contextAttempts === 1 || rejectContext ? 'ACME' : 'Client: ACME' }] };
+          if (contextAttempts > 1 && !rejectContext) assert.match(prompt, /previous response was invalid/);
+        } else {
+          value = { candidates: [] };
+        }
+      } else if (prompt.includes('Verify extracted values from')) {
+        value = { needsCorrection: false, issues: [] };
+      } else {
+        value = {
+          value: target.includes('Trade: BUY') ? [{ value: { client: '', trade: 'BUY' }, evidence: 'Trade: BUY' }] : [],
+          confidence: 0.9,
+        };
+      }
+      return { ok: true, json: async () => ({ model: 'test', message: { content: JSON.stringify(value) }, prompt_eval_count: 10, eval_count: 5 }) };
+    };
+    outputs.clear();
+    await registrations.get('extractDocument').handler({ documentId: String(document._id) }, context);
+    await registrations.get('chunkExtractDocument').handler(JSON.parse([...outputs.values()][0]), context);
+    assert.equal(document.status, 'extraction_completed');
+    assert.deepEqual(document.extractedData[0].value, [{ client: 'ACME', trade: 'BUY' }]);
+    assert.equal(document.extractedData[0].sourceEvidence[0].quote, 'Trade: BUY');
+    assert.equal(document.extractedData[0].contextEvidence[0].evidence.quote, 'Client: ACME');
+    assert.deepEqual(document.extractedData[0].contextEvidence[0].rowIndexes, [0]);
+    assert.equal(contextAttempts, 2);
+    assert.equal(document.processingMetrics.inputTokens, totalCalls * 10 + embeddingCalls);
+    assert.ok(warnings.some((message) => message.includes('Retrying table context extraction') && !message.includes('ACME')));
+
+    document.status = 'classification_completed';
+    document.chunkExtractionAttemptId = undefined;
+    contextAttempts = 0;
+    rejectContext = true;
+    outputs.clear();
+    await registrations.get('extractDocument').handler({ documentId: String(document._id) }, context);
+    await registrations.get('chunkExtractDocument').handler(JSON.parse([...outputs.values()][0]), context);
+    assert.equal(document.status, 'failed');
+    assert.equal(contextAttempts, 2);
+    assert.match(document.error, /Invalid table context evidence.*chunk 1.*identifying label/);
+    assert.ok(!document.error.includes('ACME'));
 
     global.fetch = async () => ({ ok: true, json: async () => ({
       model: 'test', message: { content: 'sensitive invalid response' },
