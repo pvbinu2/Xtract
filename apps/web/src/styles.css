@@ -5854,17 +5854,19 @@ textarea {
 .test-model-workspace {
   display: grid;
   grid-template-columns: minmax(420px, 1.1fr) minmax(320px, 0.9fr);
+  grid-template-rows: minmax(0, 1fr);
   gap: 14px;
-  min-height: 620px;
+  height: 100vh;
 }
 
-.test-model-file-pane {
+.test-model-workspace .test-model-file-pane {
   min-height: 0;
   padding: 12px;
 }
 
 .test-model-data-pane {
   min-width: 0;
+  min-height: 0;
   overflow: auto;
   border: 1px solid var(--border);
   border-radius: 8px;
@@ -6016,15 +6018,16 @@ textarea {
 
   .test-model-workspace {
     grid-template-columns: 1fr;
-    min-height: 0;
+    grid-template-rows: auto auto;
+    height: auto;
   }
 
-  .test-model-file-pane {
-    min-height: 520px;
+  .test-model-workspace .test-model-file-pane {
+    height: min(520px, 100vh);
   }
 
   .test-model-data-pane {
-    max-height: none;
+    max-height: 100vh;
   }
 }
 
