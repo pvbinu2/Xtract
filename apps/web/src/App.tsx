@@ -73,6 +73,7 @@ import {
 import { api, authToken, SESSION_EXPIRED_EVENT, AppConfigPayload, clearAuthToken, HealthCheckResult, ReprocessDocumentPayload, saveAuthToken, WorkbookMetadata, WorkbookSheet } from './api';
 import { createDocumentRealtimeConnection } from './document-realtime';
 import { selectReviewCandidate } from './conflict-resolution';
+import { spreadsheetAxis } from './spreadsheet-layout';
 import { AuthUser, BusinessReviewSummary, DemoRequest, DisplayCurrency, DocumentType, ExtractedValue, ExtractionField, FieldType, IncomingDocument, PagedResult, ReasoningEffort, SubscriptionSummary, TableColumn, UserRole } from './types';
 
 GlobalWorkerOptions.workerSrc = new URL('pdfjs-dist/legacy/build/pdf.worker.mjs', import.meta.url).toString();
@@ -8582,15 +8583,18 @@ function SpreadsheetViewer({ documentId, navigation, activeReferences, selection
   const [metadata, setMetadata] = useState<WorkbookMetadata | null>(null);
   const [sheet, setSheet] = useState<WorkbookSheet | null>(null);
   const [sheetIndex, setSheetIndex] = useState(0);
-  const [viewport, setViewport] = useState({ row: 0, column: 0 });
+  const [viewport, setViewport] = useState({ top: 0, left: 0, width: 0, height: 0 });
+  const [sheetSizes, setSheetSizes] = useState<Record<number, { rows: Record<number, number>; columns: Record<number, number> }>>({});
   const [selection, setSelection] = useState<{ startRow: number; startColumn: number; endRow: number; endColumn: number } | null>(null);
   const [selecting, setSelecting] = useState(false);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const resizeRef = useRef<{ axis: 'rows' | 'columns'; index: number; start: number; size: number; pointerId: number } | null>(null);
   const rowHeight = 32;
   const columnWidth = 140;
 
   useEffect(() => {
     let cancelled = false;
-    setMetadata(null); setSheet(null); setSelection(null);
+    setMetadata(null); setSheet(null); setSelection(null); setSheetSizes({});
     api.documentWorkbook(documentId).then((result) => {
       if (cancelled) return;
       setMetadata(result);
@@ -8602,12 +8606,69 @@ function SpreadsheetViewer({ documentId, navigation, activeReferences, selection
   useEffect(() => {
     if (!metadata?.sheets.some((candidate) => candidate.index === sheetIndex)) return;
     let cancelled = false;
-    setSheet(null); setSelection(null); setViewport({ row: 0, column: 0 });
+    setSheet(null); setSelection(null);
     api.documentWorkbookSheet(documentId, sheetIndex).then((result) => !cancelled && setSheet(result))
       .catch((error) => !cancelled && onNotify(error instanceof Error ? error.message : 'Failed to load worksheet', 'error'));
     return () => { cancelled = true; };
   }, [documentId, metadata, sheetIndex]);
 
+  useEffect(() => {
+    const element = scrollRef.current;
+    if (!element) return;
+    const updateViewport = () => setViewport({ top: element.scrollTop, left: element.scrollLeft, width: element.clientWidth, height: element.clientHeight });
+    updateViewport();
+    const observer = new ResizeObserver(updateViewport);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [sheet]);
+
+  const sizes = sheetSizes[sheetIndex];
+  const rowAxis = useMemo(() => spreadsheetAxis(sheet?.rowCount ?? 0, rowHeight, sizes?.rows ?? {}), [sheet, sizes]);
+  const columnAxis = useMemo(() => spreadsheetAxis(sheet?.columnCount ?? 0, columnWidth, sizes?.columns ?? {}), [sheet, sizes]);
+  const resize = (axis: 'rows' | 'columns', index: number, size: number) => {
+    const minimum = axis === 'rows' ? 24 : 48;
+    const nextSize = Math.max(minimum, Math.min(2000, Math.round(size)));
+    setSheetSizes((current) => {
+      const currentSheet = current[sheetIndex] ?? { rows: {}, columns: {} };
+      return { ...current, [sheetIndex]: { ...currentSheet, [axis]: { ...currentSheet[axis], [index]: nextSize } } };
+    });
+  };
+  const resizeHandle = (axis: 'rows' | 'columns', index: number, size: number, label: string) => (
+    <span
+      className={`spreadsheet-resize-handle ${axis}`}
+      role="separator"
+      tabIndex={0}
+      aria-label={`Resize ${label}`}
+      aria-orientation={axis === 'columns' ? 'vertical' : 'horizontal'}
+      aria-valuemin={axis === 'rows' ? 24 : 48}
+      aria-valuemax={2000}
+      aria-valuenow={size}
+      onPointerDown={(event) => {
+        if (event.button !== 0) return;
+        event.preventDefault();
+        event.stopPropagation();
+        resizeRef.current = { axis, index, size, start: axis === 'columns' ? event.clientX : event.clientY, pointerId: event.pointerId };
+        event.currentTarget.setPointerCapture(event.pointerId);
+      }}
+      onPointerMove={(event) => {
+        const drag = resizeRef.current;
+        if (!drag || drag.pointerId !== event.pointerId) return;
+        resize(drag.axis, drag.index, drag.size + (drag.axis === 'columns' ? event.clientX : event.clientY) - drag.start);
+      }}
+      onPointerUp={(event) => {
+        if (resizeRef.current?.pointerId === event.pointerId) resizeRef.current = null;
+      }}
+      onPointerCancel={() => { resizeRef.current = null; }}
+      onLostPointerCapture={() => { resizeRef.current = null; }}
+      onKeyDown={(event) => {
+        const increase = axis === 'columns' ? 'ArrowRight' : 'ArrowDown';
+        const decrease = axis === 'columns' ? 'ArrowLeft' : 'ArrowUp';
+        if (event.key !== increase && event.key !== decrease) return;
+        event.preventDefault();
+        resize(axis, index, size + (event.key === increase ? 10 : -10));
+      }}
+    />
+  );
   const cellMap = useMemo(() => new Map((sheet?.cells || []).map((cell) => [`${cell.row}:${cell.column}`, cell.value])), [sheet]);
   const range = selection ? {
     top: Math.min(selection.startRow, selection.endRow), bottom: Math.max(selection.startRow, selection.endRow),
@@ -8630,8 +8691,8 @@ function SpreadsheetViewer({ documentId, navigation, activeReferences, selection
       },
     };
   };
-  const rows = sheet ? Array.from({ length: Math.min(35, Math.max(0, sheet.rowCount - viewport.row)) }, (_, index) => viewport.row + index) : [];
-  const columns = sheet ? Array.from({ length: Math.min(12, Math.max(0, sheet.columnCount - viewport.column)) }, (_, index) => viewport.column + index) : [];
+  const rows = rowAxis.visible(viewport.top, Math.max(0, viewport.height - rowHeight));
+  const columns = columnAxis.visible(viewport.left, Math.max(0, viewport.width - 52));
 
   return <div className="spreadsheet-viewer">
     <div className="document-viewer-navigation">
@@ -8642,13 +8703,20 @@ function SpreadsheetViewer({ documentId, navigation, activeReferences, selection
     </div>
     {!sheet && <div className="pdf-page-state">Loading worksheet.</div>}
     {sheet && sheet.rowCount === 0 && <div className="pdf-page-state">This worksheet is empty.</div>}
-    {sheet && sheet.rowCount > 0 && <div className="spreadsheet-scroll" onScroll={(event) => {
-      setViewport({ row: Math.floor(event.currentTarget.scrollTop / rowHeight), column: Math.floor(event.currentTarget.scrollLeft / columnWidth) });
+    {sheet && sheet.rowCount > 0 && <div className="spreadsheet-scroll" ref={scrollRef} onScroll={(event) => {
+      const element = event.currentTarget;
+      setViewport({ top: element.scrollTop, left: element.scrollLeft, width: element.clientWidth, height: element.clientHeight });
     }} onPointerUp={() => setSelecting(false)}>
-      <div className="spreadsheet-canvas" style={{ width: 52 + sheet.columnCount * columnWidth, height: 32 + sheet.rowCount * rowHeight }}>
-        {columns.map((column) => <div className="spreadsheet-column-heading" key={column} style={{ left: 52 + column * columnWidth, top: viewport.row * rowHeight }}>{spreadsheetColumnName(column)}</div>)}
+      <div className="spreadsheet-canvas" style={{ width: 52 + columnAxis.offset(sheet.columnCount), height: 32 + rowAxis.offset(sheet.rowCount) }}>
+        {columns.map((column) => <div className="spreadsheet-column-heading" key={column} style={{ left: 52 + columnAxis.offset(column), top: viewport.top, width: columnAxis.size(column) }}>
+          {spreadsheetColumnName(column)}
+          {resizeHandle('columns', column, columnAxis.size(column), `column ${spreadsheetColumnName(column)}`)}
+        </div>)}
         {rows.map((row) => <Fragment key={row}>
-          <div className="spreadsheet-row-heading" style={{ left: viewport.column * columnWidth, top: 32 + row * rowHeight }}>{row + 1}</div>
+          <div className="spreadsheet-row-heading" style={{ left: viewport.left, top: 32 + rowAxis.offset(row), height: rowAxis.size(row) }}>
+            {row + 1}
+            {resizeHandle('rows', row, rowAxis.size(row), `row ${row + 1}`)}
+          </div>
           {columns.map((column) => {
             const selected = Boolean(range && row >= range.top && row <= range.bottom && column >= range.left && column <= range.right);
             const address = `${spreadsheetColumnName(column)}${row + 1}`;
@@ -8660,7 +8728,7 @@ function SpreadsheetViewer({ documentId, navigation, activeReferences, selection
                 && column >= Math.min(start.column, end.column) && column <= Math.max(start.column, end.column));
             });
             return <div key={column} className={`spreadsheet-cell${selected ? ' selected' : ''}${active ? ' active' : ''}`}
-              style={{ left: 52 + column * columnWidth, top: 32 + row * rowHeight }}
+              style={{ left: 52 + columnAxis.offset(column), top: 32 + rowAxis.offset(row), width: columnAxis.size(column), height: rowAxis.size(row) }}
               onPointerDown={() => { if (selectionMode) { setSelecting(true); setSelection({ startRow: row, startColumn: column, endRow: row, endColumn: column }); } }}
               onPointerEnter={() => { if (selectionMode && selecting) setSelection((current) => current ? { ...current, endRow: row, endColumn: column } : current); }}>
               {cellMap.get(`${row}:${column}`) || ''}

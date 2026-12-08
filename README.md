@@ -90,6 +90,11 @@ Roles:
 
 The processor Function app includes a blob trigger for the `trigger` storage container. When a new file is uploaded to `trigger`, the function moves it to the `processing` container, creates an `IncomingDocument` record with `status: received`, and enqueues the `document-processing` queue. Files in the processing container use a document-scoped layout: `{documentId}/{source-file}` plus `{documentId}/{source-name}.ocr` or `.md`. The prepared text artifact is reused by classification and extraction.
 
+In the workbook viewer, drag the right edge of a column heading or the bottom
+edge of a row heading to resize it. The resize handles also support arrow keys.
+Sizes are kept separately for each sheet while the viewer is open; they do not
+change the source workbook.
+
 ### Real-time Document Status
 
 Document status changes are broadcast through the self-hosted ASP.NET Core SignalR service in `services/realtime`. Docker Compose exposes the hub at `http://127.0.0.1:5080/hubs/documents`. The hub validates the same JWT issued by the API and accepts backend broadcasts through a separately protected internal endpoint.

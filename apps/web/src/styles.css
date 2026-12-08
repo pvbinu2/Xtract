@@ -8101,9 +8101,14 @@ textarea {
   white-space: nowrap;
 }
 
-.spreadsheet-cell { width: 140px; height: 32px; padding: 7px 8px; background: #fff; }
+.spreadsheet-cell { width: 140px; height: 32px; padding: 7px 8px; background: #fff; white-space: pre-wrap; overflow-wrap: anywhere; }
 .spreadsheet-column-heading { z-index: 2; width: 140px; height: 32px; padding: 7px; text-align: center; font-weight: 700; background: #eef2f7; }
 .spreadsheet-row-heading { z-index: 2; width: 52px; height: 32px; padding: 7px; text-align: center; font-weight: 700; background: #eef2f7; }
+.spreadsheet-resize-handle { position: absolute; z-index: 1; touch-action: none; }
+.spreadsheet-resize-handle.columns { top: 0; right: 0; width: 8px; height: 100%; cursor: col-resize; }
+.spreadsheet-resize-handle.rows { right: 0; bottom: 0; left: 0; height: 8px; cursor: row-resize; }
+.spreadsheet-resize-handle:hover,
+.spreadsheet-resize-handle:focus-visible { background: #2563eb; outline: none; }
 .spreadsheet-cell.selected { background: #dbeafe; outline: 2px solid #2563eb; outline-offset: -2px; }
 .spreadsheet-cell.active { background: #fef3c7; outline: 2px solid #f59e0b; outline-offset: -2px; }
 
