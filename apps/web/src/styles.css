@@ -8102,6 +8102,7 @@ textarea {
 }
 
 .spreadsheet-cell { width: 140px; height: 32px; padding: 7px 8px; background: #fff; white-space: pre-wrap; overflow-wrap: anywhere; }
+.spreadsheet-cell.selectable { cursor: crosshair; }
 .spreadsheet-column-heading { z-index: 2; width: 140px; height: 32px; padding: 7px; text-align: center; font-weight: 700; background: #eef2f7; }
 .spreadsheet-row-heading { z-index: 2; width: 52px; height: 32px; padding: 7px; text-align: center; font-weight: 700; background: #eef2f7; }
 .spreadsheet-resize-handle { position: absolute; z-index: 1; touch-action: none; }
@@ -8158,6 +8159,13 @@ html[data-theme='dark'] .spreadsheet-cell.active {
 }
 
 .spreadsheet-selection-actions button { padding: 6px 10px; border: 0; border-radius: 6px; cursor: pointer; }
+
+.spreadsheet-selection-hint {
+  padding: 8px 12px;
+  color: var(--text);
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+}
 
 .pdf-toolbar {
   z-index: 2;

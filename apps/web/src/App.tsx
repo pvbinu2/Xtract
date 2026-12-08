@@ -775,7 +775,7 @@ function OperationsApp() {
         vectorDatabaseApiKeyConfigured: Boolean(saved.vectorDatabaseApiKeyConfigured),
         classificationModel: saved.classificationModel || lowCostOpenAIModel,
         classificationReasoningEffort: saved.classificationReasoningEffort || 'low',
-        classificationMode: saved.classificationMode === 'llm' || saved.classificationMode === 'rag' ? saved.classificationMode : 'vector',
+        classificationMode: saved.classificationMode === 'llm' || saved.classificationMode === 'rag' || saved.classificationMode === 'auto' ? saved.classificationMode : 'vector',
         classificationRagTopK: Math.min(50, Math.max(1, Number(saved.classificationRagTopK) || 5)),
         classificationLowConfidenceFallbackEnabled: Boolean(saved.classificationLowConfidenceFallbackEnabled),
         classificationLowConfidenceThreshold: Math.min(100, Math.max(1, Number(saved.classificationLowConfidenceThreshold) || 60)),
@@ -839,7 +839,7 @@ function OperationsApp() {
             vectorDatabaseApiKeyConfigured: Boolean(parsed.vectorDatabaseApiKeyConfigured),
             classificationModel: parsed.classificationModel || lowCostOpenAIModel,
             classificationReasoningEffort: parsed.classificationReasoningEffort || 'low',
-            classificationMode: parsed.classificationMode === 'llm' || parsed.classificationMode === 'rag' ? parsed.classificationMode : 'vector',
+            classificationMode: parsed.classificationMode === 'llm' || parsed.classificationMode === 'rag' || parsed.classificationMode === 'auto' ? parsed.classificationMode : 'vector',
             classificationRagTopK: Math.min(50, Math.max(1, Number(parsed.classificationRagTopK) || 5)),
             classificationLowConfidenceFallbackEnabled: Boolean(parsed.classificationLowConfidenceFallbackEnabled),
             classificationLowConfidenceThreshold: Math.min(100, Math.max(1, Number(parsed.classificationLowConfidenceThreshold) || 60)),
@@ -3542,9 +3542,10 @@ function ClassificationModeControls({
           <option value="vector">Vector classification</option>
           <option value="llm">LLM classification (all types)</option>
           <option value="rag">RAG classification</option>
+          <option value="auto">Auto classification</option>
         </select>
       </label>
-      {config.classificationMode === 'rag' && (
+      {(config.classificationMode === 'rag' || config.classificationMode === 'auto') && (
         <label>
           RAG top results
           <input
@@ -4744,7 +4745,9 @@ function ClassificationScreen({
                   ? `Top vector result using ${embeddingModelLabel(config)}; large documents use all retrieved types and an LLM decision.`
                   : config.classificationMode === 'rag'
                     ? `LLM chooses from the top ${config.classificationRagTopK} vector results, or all retrieved types for large documents.`
-                    : 'LLM chooses from all configured document types.'}
+                    : config.classificationMode === 'auto'
+                      ? `Select the top type above 90% when it leads by at least 20 percentage points or is the only result; otherwise use RAG (top ${config.classificationRagTopK}). Large documents use the LLM.`
+                      : 'LLM chooses from all configured document types.'}
               </small>
             </div>
             <button
@@ -7710,7 +7713,7 @@ function ValidationScreen({
     setTableEditBoundingBoxes([]);
     setTableEditCellReferences([]);
     setTableSelectionTarget(null);
-    setCopyFromDocumentKey(null);
+    setCopyFromDocumentKey(document?.workbookArtifactBlobName ? item.key : null);
     setActiveFieldKey(item.key);
     setEditingValueKey(item.key);
     setEditingValueDraft(coerceValue(item.value));
@@ -7997,8 +8000,11 @@ function ValidationScreen({
             navigation={backButton}
             activeReferences={tableEditIndex !== null && values[tableEditIndex]?.key === activeFieldKey
               ? tableEditCellReferences
-              : values.find((item) => item.key === activeFieldKey)?.cellReferences || []}
+              : editingValueKey === activeFieldKey
+                ? editingValueCellReferences
+                : values.find((item) => item.key === activeFieldKey)?.cellReferences || []}
             selectionMode={copyFromDocumentKey !== null}
+            selectionTarget={`${copyFromDocumentKey ?? ''}:${tableSelectionTarget?.rowIndex ?? ''}:${tableSelectionTarget?.column ?? ''}`}
             onReplaceSelection={({ text, reference }) => {
               if (tableSelectionTarget) {
                 updateSelectedTableCell(text, false);
@@ -8571,11 +8577,12 @@ function spreadsheetCellCoordinates(address: string) {
   return { row: Number(match[2]) - 1, column };
 }
 
-function SpreadsheetViewer({ documentId, navigation, activeReferences, selectionMode, onReplaceSelection, onAppendSelection, onNotify }: {
+function SpreadsheetViewer({ documentId, navigation, activeReferences, selectionMode, selectionTarget, onReplaceSelection, onAppendSelection, onNotify }: {
   documentId: string;
   navigation?: ReactNode;
   activeReferences: NonNullable<ExtractedValue['cellReferences']>;
   selectionMode: boolean;
+  selectionTarget?: string;
   onReplaceSelection: (selection: { text: string; reference: NonNullable<ExtractedValue['cellReferences']>[number] }) => void;
   onAppendSelection: (selection: { text: string; reference: NonNullable<ExtractedValue['cellReferences']>[number] }) => void;
   onNotify: (message: string, tone?: 'success' | 'error' | 'info') => void;
@@ -8611,6 +8618,22 @@ function SpreadsheetViewer({ documentId, navigation, activeReferences, selection
       .catch((error) => !cancelled && onNotify(error instanceof Error ? error.message : 'Failed to load worksheet', 'error'));
     return () => { cancelled = true; };
   }, [documentId, metadata, sheetIndex]);
+
+  useEffect(() => {
+    setSelection(null);
+    setSelecting(false);
+  }, [selectionMode, selectionTarget]);
+
+  useEffect(() => {
+    if (!selecting) return;
+    const stopSelecting = () => setSelecting(false);
+    window.addEventListener('pointerup', stopSelecting);
+    window.addEventListener('pointercancel', stopSelecting);
+    return () => {
+      window.removeEventListener('pointerup', stopSelecting);
+      window.removeEventListener('pointercancel', stopSelecting);
+    };
+  }, [selecting]);
 
   useEffect(() => {
     const element = scrollRef.current;
@@ -8701,6 +8724,7 @@ function SpreadsheetViewer({ documentId, navigation, activeReferences, selection
       {(metadata?.sheets || []).map((candidate) => <button key={candidate.index} className={candidate.index === sheetIndex ? 'active' : ''} onClick={() => setSheetIndex(candidate.index)}>{candidate.name}</button>)}
     </div>
     </div>
+    {selectionMode && <div className="spreadsheet-selection-hint" role="status">Select a cell or drag across a range, then choose Replace or Append. Save the entity when finished.</div>}
     {!sheet && <div className="pdf-page-state">Loading worksheet.</div>}
     {sheet && sheet.rowCount === 0 && <div className="pdf-page-state">This worksheet is empty.</div>}
     {sheet && sheet.rowCount > 0 && <div className="spreadsheet-scroll" ref={scrollRef} onScroll={(event) => {
@@ -8727,9 +8751,9 @@ function SpreadsheetViewer({ documentId, navigation, activeReferences, selection
               return Boolean(start && end && row >= Math.min(start.row, end.row) && row <= Math.max(start.row, end.row)
                 && column >= Math.min(start.column, end.column) && column <= Math.max(start.column, end.column));
             });
-            return <div key={column} className={`spreadsheet-cell${selected ? ' selected' : ''}${active ? ' active' : ''}`}
+            return <div key={column} className={`spreadsheet-cell${selectionMode ? ' selectable' : ''}${selected ? ' selected' : ''}${active ? ' active' : ''}`}
               style={{ left: 52 + columnAxis.offset(column), top: 32 + rowAxis.offset(row), width: columnAxis.size(column), height: rowAxis.size(row) }}
-              onPointerDown={() => { if (selectionMode) { setSelecting(true); setSelection({ startRow: row, startColumn: column, endRow: row, endColumn: column }); } }}
+              onPointerDown={(event) => { if (selectionMode && event.button === 0) { event.preventDefault(); setSelecting(true); setSelection({ startRow: row, startColumn: column, endRow: row, endColumn: column }); } }}
               onPointerEnter={() => { if (selectionMode && selecting) setSelection((current) => current ? { ...current, endRow: row, endColumn: column } : current); }}>
               {cellMap.get(`${row}:${column}`) || ''}
             </div>;
@@ -8739,8 +8763,8 @@ function SpreadsheetViewer({ documentId, navigation, activeReferences, selection
     </div>}
     {selectionMode && range && <div className="spreadsheet-selection-actions">
       <button onClick={async () => { const payload = selectedPayload(); if (!payload?.text) return; try { await navigator.clipboard.writeText(payload.text); onNotify('Selected cells copied', 'success'); } catch { onNotify('Clipboard access failed', 'error'); } }}>Copy</button>
-      <button onClick={() => { const payload = selectedPayload(); if (payload?.text) onReplaceSelection(payload); }}>Replace</button>
-      <button onClick={() => { const payload = selectedPayload(); if (payload?.text) onAppendSelection(payload); }}>Append</button>
+      <button onClick={() => { const payload = selectedPayload(); if (payload?.text) { onReplaceSelection(payload); setSelection(null); } }}>Replace</button>
+      <button onClick={() => { const payload = selectedPayload(); if (payload?.text) { onAppendSelection(payload); setSelection(null); } }}>Append</button>
     </div>}
   </div>;
 }

@@ -543,7 +543,22 @@ async function upsertDocumentTypeVectors(documentType, samples, options = {}) {
   await vectorDatabase(options).upsert(points);
 }
 
-async function searchDocumentTypeVectors(document, textOptions = {}, options = {}, resultLimit) {
+async function searchAutoCandidates(database, embedding, initialLimit, candidateIds) {
+  const maximumLimit = Math.max(initialLimit, 10000);
+  let limit = initialLimit;
+  while (true) {
+    const hits = await database.search(embedding, limit);
+    const eligibleIds = new Set(hits.map((hit) => String(hit.payload?.documentTypeId || ''))
+      .filter((id) => candidateIds.has(id)));
+    if (eligibleIds.size >= 2 || (candidateIds.size === 1 && eligibleIds.size === 1) || hits.length < limit) {
+      return { hits, complete: true };
+    }
+    if (limit >= maximumLimit) return { hits, complete: false };
+    limit = Math.min(maximumLimit, limit * 2);
+  }
+}
+
+async function searchDocumentTypeVectors(document, textOptions = {}, options = {}, resultLimit, candidateIds) {
   const text = typeof options.preparedText === 'string'
     ? options.preparedText.slice(0, Number(process.env.CLASSIFIER_TEXT_LIMIT || 36000))
     : await extractDocumentText(document.filePath, Number(process.env.CLASSIFIER_TEXT_LIMIT || 36000), {
@@ -558,6 +573,7 @@ async function searchDocumentTypeVectors(document, textOptions = {}, options = {
   const hitsByPoint = new Map();
   let embeddingMetrics = emptyMetrics(embeddingModelName(options));
   let ensuredVectorSize = 0;
+  let complete = true;
 
   for (const chunk of chunks) {
     const embedded = await embedText(chunk, options);
@@ -566,12 +582,14 @@ async function searchDocumentTypeVectors(document, textOptions = {}, options = {
       await ensureVectorCollection(ensuredVectorSize, options);
     }
     embeddingMetrics = addMetrics(embeddingMetrics, embedded.metrics);
-    const hits = await vectorDatabase(options).search(
-      embedded.embedding,
-      resultLimit || Number(process.env.CLASSIFIER_VECTOR_LIMIT || 5),
-    );
+    const database = vectorDatabase(options);
+    const limit = resultLimit || Number(process.env.CLASSIFIER_VECTOR_LIMIT || 5);
+    const search = candidateIds
+      ? await searchAutoCandidates(database, embedded.embedding, limit, candidateIds)
+      : { hits: await database.search(embedded.embedding, limit), complete: true };
+    complete = complete && search.complete;
 
-    for (const hit of hits) {
+    for (const hit of search.hits) {
       const existing = hitsByPoint.get(hit.id);
       if (!existing || hit.score > existing.score) hitsByPoint.set(hit.id, hit);
     }
@@ -580,6 +598,7 @@ async function searchDocumentTypeVectors(document, textOptions = {}, options = {
   return {
     hits: Array.from(hitsByPoint.values()).sort((a, b) => b.score - a.score),
     metrics: embeddingMetrics,
+    complete,
   };
 }
 
@@ -622,7 +641,7 @@ async function classifyDocument(document, documentTypes, options = {}) {
   }
 
   const useOcr = Boolean(options.useOcr);
-  const classificationMode = ['vector', 'llm', 'rag'].includes(options.classificationMode)
+  const classificationMode = ['vector', 'llm', 'rag', 'auto'].includes(options.classificationMode)
     ? options.classificationMode
     : 'vector';
   const ragTopK = Math.min(50, Math.max(1, Number(options.ragTopK) || 5));
@@ -635,7 +654,9 @@ async function classifyDocument(document, documentTypes, options = {}) {
   let embeddingMetrics = emptyMetrics(embeddingModelName(options));
   let largeDocument = false;
   let fullText;
-  const needsVectorSearch = classificationMode === 'vector' || classificationMode === 'rag';
+  let autoSearchComplete = false;
+  const candidateById = new Map(candidates.map((candidate) => [String(candidate._id), candidate]));
+  const needsVectorSearch = classificationMode !== 'llm';
   if (needsVectorSearch && (embeddingProviderName(options) === 'ollama' || options.apiKey)) {
     try {
       fullText = typeof options.preparedText === 'string'
@@ -645,14 +666,16 @@ async function classifyDocument(document, documentTypes, options = {}) {
         });
       const embedded = await embedDocumentChunks(fullText, options);
       largeDocument = embedded.wasSplit;
-      const resultLimit = classificationMode === 'rag'
+      const resultLimit = classificationMode === 'rag' || classificationMode === 'auto'
         ? Math.max(ragTopK * 3, Number(process.env.CLASSIFIER_VECTOR_LIMIT || 5))
         : Math.max(9, Number(process.env.CLASSIFIER_VECTOR_LIMIT || 5));
       const vectorSearch = largeDocument
         ? await searchEmbeddedChunks(embedded.chunks, options, resultLimit)
-        : await searchDocumentTypeVectors(document, textOptions, { ...options, preparedText: fullText }, resultLimit);
+        : await searchDocumentTypeVectors(document, textOptions, { ...options, preparedText: fullText }, resultLimit,
+          classificationMode === 'auto' ? new Set(candidateById.keys()) : undefined);
       if (largeDocument) getFunctionLogger()?.write('info', `Classified document vector chunks (count=${embedded.chunks.length}).`);
       vectorHits = vectorSearch.hits;
+      autoSearchComplete = vectorSearch.complete === true;
       embeddingMetrics = largeDocument
         ? vectorSearch.metrics
         : addMetrics(embedded.chunks[0].metrics, vectorSearch.metrics);
@@ -661,7 +684,6 @@ async function classifyDocument(document, documentTypes, options = {}) {
     }
   }
 
-  const candidateById = new Map(candidates.map((candidate) => [String(candidate._id), candidate]));
   const rankedDocumentTypes = [];
   const rankedIds = new Set();
   for (const hit of vectorHits) {
@@ -679,7 +701,10 @@ async function classifyDocument(document, documentTypes, options = {}) {
     getFunctionLogger()?.write('info', `Top vector score ${(topVectorScore * 100).toFixed(2)}% is below ${(lowConfidenceThreshold * 100).toFixed(0)}%; sending all document types to the LLM.`);
   }
 
-  if (classificationMode === 'vector' && !largeDocument && !lowConfidenceFallback) {
+  const nextVectorScore = rankedDocumentTypes.length > 1 ? clampScore(rankedDocumentTypes[1].hit.score) : undefined;
+  const autoVectorDecision = classificationMode === 'auto' && autoSearchComplete && topVectorScore > 0.9 &&
+    (nextVectorScore === undefined || topVectorScore - nextVectorScore >= 0.2 - Number.EPSILON);
+  if ((classificationMode === 'vector' || autoVectorDecision) && !largeDocument && !lowConfidenceFallback) {
     const topResult = rankedDocumentTypes[0];
     if (!topResult) {
       throw new Error('Vector classification returned no trained document type. Train the classifier and verify the embedding provider configuration.');
@@ -703,7 +728,7 @@ async function classifyDocument(document, documentTypes, options = {}) {
   }
 
   const selectedRankedTypes = largeDocument ? rankedDocumentTypes : rankedDocumentTypes.slice(0, ragTopK);
-  const useRetrievedCandidates = !lowConfidenceFallback && (classificationMode === 'rag' || largeDocument);
+  const useRetrievedCandidates = !lowConfidenceFallback && (classificationMode === 'rag' || classificationMode === 'auto' || largeDocument);
   const llmCandidates = useRetrievedCandidates
     ? selectedRankedTypes.map(({ documentType }) => documentType)
     : candidates;
@@ -725,15 +750,17 @@ async function classifyDocument(document, documentTypes, options = {}) {
         throw new Error('An AI provider must be configured for large-document classification.');
       }
       return {
-        ...fallbackClassify(document.originalName || document.fileName || '', llmCandidates, options),
+        ...fallbackClassify(document.originalName || document.fileName || '', llmCandidates,
+          classificationMode === 'auto' ? { ...options, classificationMode: useRetrievedCandidates ? 'rag' : 'llm' } : options),
         classificationCandidates,
+        ...(classificationMode === 'auto' ? { embeddingMetrics } : {}),
       };
     }
 
     const useDocumentText = largeDocument || typeof options.preparedText === 'string' ||
       useOcr ||
       providerName(options) === 'ollama' ||
-      classificationMode === 'rag' ||
+      classificationMode === 'rag' || classificationMode === 'auto' ||
       lowConfidenceFallback;
     let documentText = '';
     if (useDocumentText) {
@@ -799,11 +826,13 @@ async function classifyDocument(document, documentTypes, options = {}) {
       ...options,
       model: requestConfig.model,
       ...(needsSummary ? { classificationContext: contextSize } : {}),
-    }, `${classificationMode === 'rag' ? 'RAG' : 'LLM'} classifier for ${document._id || document.fileName}`);
+    }, `${useRetrievedCandidates ? 'RAG' : 'LLM'} classifier for ${document._id || document.fileName}`);
     if (!response) {
       return {
-        ...fallbackClassify(document.originalName || document.fileName || '', llmCandidates, options),
+        ...fallbackClassify(document.originalName || document.fileName || '', llmCandidates,
+          classificationMode === 'auto' ? { ...options, classificationMode: useRetrievedCandidates ? 'rag' : 'llm' } : options),
         classificationCandidates,
+        ...(classificationMode === 'auto' ? { embeddingMetrics } : {}),
       };
     }
     const classificationMetrics = needsSummary

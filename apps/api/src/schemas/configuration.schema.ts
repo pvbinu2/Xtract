@@ -6,7 +6,7 @@ export type { IngestionFileType } from '@xtract/common';
 
 export type ConfigurationDocument = Configuration & Document;
 export type AiProvider = 'openai' | 'custom' | 'ollama';
-export type ClassificationMode = 'vector' | 'llm' | 'rag';
+export type ClassificationMode = 'vector' | 'llm' | 'rag' | 'auto';
 export type DocumentIngestionTrigger = 'event-grid' | 'blob';
 export type DeploymentMode = 'self_hosted' | 'subscription';
 @Schema({ collection: 'configuration' })
