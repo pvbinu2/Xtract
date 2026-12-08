@@ -201,6 +201,37 @@ For end-to-end Service Bus processing, classification, storage, and Docling mark
 docker compose up -d mongo azurite servicebus-sql servicebus-emulator qdrant docling-markdown
 ```
 
+Azurite stores local blobs, queues, and tables in the `azurite-data` Docker
+volume. Container restarts and ordinary `docker compose down` preserve this
+volume; `docker compose down -v`, volume removal, or resetting Docker's data
+deletes it. Back up the volume if the data is important.
+
+If upgrading from a Compose configuration without `--location /data`, migrate
+the existing Azurite data **before recreating** the container. Stop dependent
+applications first, then run these commands from the repository directory. The
+backup directory must not already exist. The copy into the volume refuses to
+run if the volume is not empty; in that case, inspect and back up both data
+sets before deciding how to proceed.
+
+```bash
+(
+set -e
+mkdir azurite-backup
+AZURITE_VOLUME=$(docker inspect xtract-azurite --format '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Name}}{{end}}{{end}}')
+test -n "$AZURITE_VOLUME"
+docker compose stop azurite
+docker cp xtract-azurite:/opt/azurite/. ./azurite-backup
+docker run --rm -v "$(pwd)/azurite-backup:/backup:ro" \
+  -v "$AZURITE_VOLUME:/data" --entrypoint sh mcr.microsoft.com/azure-storage/azurite:3.34.0 -c \
+  'test -z "$(ls -A /data)" || { echo "Azurite volume is not empty; migration stopped." >&2; exit 1; }; test -f /backup/__azurite_db_blob__.json || { echo "Old Azurite database not found; migration stopped." >&2; exit 1; }; find /backup -maxdepth 1 \( -name "__azurite_db_*" -o -name "__blobstorage__" -o -name "__queuestorage__" \) -exec sh -c '"'"'cp -a "$@" /data/'"'"' sh {} +'
+docker compose up -d --no-deps azurite
+)
+```
+
+If any command fails, do not recreate the old container until the data has
+been inspected. Keep the backup until the migrated containers and blobs have
+been verified.
+
 The Service Bus emulator exposes AMQP on port `5672` and its health endpoint at `http://127.0.0.1:5300/health`. Its queues are declared in `servicebus-emulator-config.json`; emulator data is intentionally non-persistent.
 
 After changing the queue configuration, recreate the emulator with `docker compose up -d --no-deps --force-recreate servicebus-emulator`. This interrupts processing and discards emulator messages.
