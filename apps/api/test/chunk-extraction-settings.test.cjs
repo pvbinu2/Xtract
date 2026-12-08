@@ -36,3 +36,10 @@ test('rejects invalid batch sizes', async () => {
     );
   }
 });
+
+test('Auto classification mode is saved and returned by configuration reads', async () => {
+  const service = createService();
+  assert.equal((await service.getPublic()).classificationMode, 'vector');
+  await service.save({ downstreamUrl: '', deleteAfterDownstream: false, classificationMode: 'auto' });
+  assert.equal((await service.getPublic()).classificationMode, 'auto');
+});

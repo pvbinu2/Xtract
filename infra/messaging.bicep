@@ -28,6 +28,9 @@ var queueNames = [
 var serviceBusSenderRoleId = subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '69a216fc-b8fb-44d8-bc22-1f3c2cd27a39')
 var serviceBusReceiverRoleId = subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '090c5cfd-751d-490a-894a-3ce6f1109419')
 var storageBlobContributorRoleId = subscriptionResourceId('Microsoft.Authorization/roleDefinitions', 'ba92f5b4-2d11-453d-a403-e96b0029c9fe')
+var storageBlobOwnerRoleId = subscriptionResourceId('Microsoft.Authorization/roleDefinitions', 'b7e6dc6d-f1e8-4753-8033-0f276bb0955b')
+var storageQueueContributorRoleId = subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '974c5e8b-45b9-4653-ba55-5f855dd0fb88')
+var storageAccountContributorRoleId = subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '17d1049b-9a84-46fb-8f53-869881c3d3ab')
 
 resource storage 'Microsoft.Storage/storageAccounts@2023-05-01' existing = {
   name: storageAccountName
@@ -36,6 +39,30 @@ resource storage 'Microsoft.Storage/storageAccounts@2023-05-01' existing = {
 resource blobService 'Microsoft.Storage/storageAccounts/blobServices@2023-05-01' existing = {
   parent: storage
   name: 'default'
+}
+
+resource triggerContainer 'Microsoft.Storage/storageAccounts/blobServices/containers@2023-05-01' = {
+  parent: blobService
+  name: triggerContainerName
+  properties: {
+    publicAccess: 'None'
+  }
+}
+
+resource processingContainer 'Microsoft.Storage/storageAccounts/blobServices/containers@2023-05-01' = {
+  parent: blobService
+  name: 'processing'
+  properties: {
+    publicAccess: 'None'
+  }
+}
+
+resource trainContainer 'Microsoft.Storage/storageAccounts/blobServices/containers@2023-05-01' = {
+  parent: blobService
+  name: 'train'
+  properties: {
+    publicAccess: 'None'
+  }
 }
 
 resource deadLetterContainer 'Microsoft.Storage/storageAccounts/blobServices/containers@2023-05-01' = {
@@ -125,6 +152,20 @@ resource functionBlobContributor 'Microsoft.Authorization/roleAssignments@2022-0
   }
 }
 
+resource functionHostStorageRoles 'Microsoft.Authorization/roleAssignments@2022-04-01' = [for roleId in [
+  storageBlobOwnerRoleId
+  storageQueueContributorRoleId
+  storageAccountContributorRoleId
+]: {
+  name: guid(storage.id, functionPrincipalId, roleId)
+  scope: storage
+  properties: {
+    principalId: functionPrincipalId
+    principalType: 'ServicePrincipal'
+    roleDefinitionId: roleId
+  }
+}]
+
 resource storageEvents 'Microsoft.EventGrid/systemTopics@2023-12-15-preview' = {
   name: '${storageAccountName}-blob-events'
   location: location
@@ -211,6 +252,7 @@ resource blobCreatedSubscription 'Microsoft.EventGrid/systemTopics/eventSubscrip
   dependsOn: [
     eventGridSender
     eventGridDeadLetterWriter
+    triggerContainer
   ]
 }
 

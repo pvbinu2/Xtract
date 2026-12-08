@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { transitionDocumentStatus } = require('./documentProcessingCommon');
+const { extractedDataUpdate, readExtractedData, recordDocumentProcessingError, transitionDocumentStatus } = require('./documentProcessingCommon');
 
 test('guarded transition atomically updates status and unsets fields', async () => {
   const calls = [];
@@ -29,4 +29,40 @@ test('a stale guarded transition does not unset fields', async () => {
   );
   assert.equal(result, false);
   assert.equal(calls, 1);
+});
+
+test('does not apply an uncaught chunk error to a different extraction attempt', async () => {
+  let updates = 0;
+  const documents = {
+    findOne: async () => ({
+      status: 'extraction_started',
+      revision: 3,
+      chunkExtractionAttemptId: 'current-attempt',
+    }),
+    updateOne: async () => {
+      updates += 1;
+      return { matchedCount: 1 };
+    },
+  };
+  const recorded = await recordDocumentProcessingError(
+    documents,
+    { documentId: '0123456789abcdef01234567', chunkExtractionAttemptId: 'stale-attempt' },
+    'chunkExtractDocument',
+    new Error('stale request failed'),
+  );
+  assert.equal(recorded, false);
+  assert.equal(updates, 0);
+});
+
+test('preserves table context provenance in plain and encrypted extracted data', () => {
+  const data = [{
+    key: 'transactions', label: 'Transactions', type: 'table', value: [{ client: 'ACME' }],
+    contextEvidence: [{ columnKey: 'client', value: 'ACME', evidence: { start: 0, end: 12, quote: 'Client: ACME' }, rowIndexes: [0] }],
+  }];
+  const configuration = { databaseEncryptionEnabled: true, databaseDataEncryptionKey: require('crypto').randomBytes(32).toString('base64') };
+  for (const enabled of [false, true]) {
+    const document = { _id: 'document', encryptionPolicy: { databaseEncryptionEnabled: enabled } };
+    const update = extractedDataUpdate(document, data, configuration);
+    assert.deepEqual(readExtractedData({ ...document, ...update.$set }, configuration), data);
+  }
 });

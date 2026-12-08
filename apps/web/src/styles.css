@@ -5854,17 +5854,19 @@ textarea {
 .test-model-workspace {
   display: grid;
   grid-template-columns: minmax(420px, 1.1fr) minmax(320px, 0.9fr);
+  grid-template-rows: minmax(0, 1fr);
   gap: 14px;
-  min-height: 620px;
+  height: 100vh;
 }
 
-.test-model-file-pane {
+.test-model-workspace .test-model-file-pane {
   min-height: 0;
   padding: 12px;
 }
 
 .test-model-data-pane {
   min-width: 0;
+  min-height: 0;
   overflow: auto;
   border: 1px solid var(--border);
   border-radius: 8px;
@@ -6016,15 +6018,16 @@ textarea {
 
   .test-model-workspace {
     grid-template-columns: 1fr;
-    min-height: 0;
+    grid-template-rows: auto auto;
+    height: auto;
   }
 
-  .test-model-file-pane {
-    min-height: 520px;
+  .test-model-workspace .test-model-file-pane {
+    height: min(520px, 100vh);
   }
 
   .test-model-data-pane {
-    max-height: none;
+    max-height: 100vh;
   }
 }
 
@@ -8098,9 +8101,15 @@ textarea {
   white-space: nowrap;
 }
 
-.spreadsheet-cell { width: 140px; height: 32px; padding: 7px 8px; background: #fff; }
+.spreadsheet-cell { width: 140px; height: 32px; padding: 7px 8px; background: #fff; white-space: pre-wrap; overflow-wrap: anywhere; }
+.spreadsheet-cell.selectable { cursor: crosshair; }
 .spreadsheet-column-heading { z-index: 2; width: 140px; height: 32px; padding: 7px; text-align: center; font-weight: 700; background: #eef2f7; }
 .spreadsheet-row-heading { z-index: 2; width: 52px; height: 32px; padding: 7px; text-align: center; font-weight: 700; background: #eef2f7; }
+.spreadsheet-resize-handle { position: absolute; z-index: 1; touch-action: none; }
+.spreadsheet-resize-handle.columns { top: 0; right: 0; width: 8px; height: 100%; cursor: col-resize; }
+.spreadsheet-resize-handle.rows { right: 0; bottom: 0; left: 0; height: 8px; cursor: row-resize; }
+.spreadsheet-resize-handle:hover,
+.spreadsheet-resize-handle:focus-visible { background: #2563eb; outline: none; }
 .spreadsheet-cell.selected { background: #dbeafe; outline: 2px solid #2563eb; outline-offset: -2px; }
 .spreadsheet-cell.active { background: #fef3c7; outline: 2px solid #f59e0b; outline-offset: -2px; }
 
@@ -8150,6 +8159,13 @@ html[data-theme='dark'] .spreadsheet-cell.active {
 }
 
 .spreadsheet-selection-actions button { padding: 6px 10px; border: 0; border-radius: 6px; cursor: pointer; }
+
+.spreadsheet-selection-hint {
+  padding: 8px 12px;
+  color: var(--text);
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+}
 
 .pdf-toolbar {
   z-index: 2;
@@ -8873,6 +8889,16 @@ html[data-theme='dark'] .spreadsheet-cell.active {
   overflow: auto;
 }
 
+.modal-backdrop.document-error-backdrop {
+  z-index: 30;
+}
+
+.confirm-modal.document-error-modal {
+  width: min(760px, 100%);
+  max-height: min(850px, 90vh);
+  overflow: auto;
+}
+
 .clickable-status {
   cursor: pointer;
   transition: box-shadow 160ms ease, transform 160ms ease;
@@ -8926,6 +8952,49 @@ button.clickable-status {
 .document-flow-summary small {
   color: var(--muted);
   font-size: 11px;
+}
+
+.document-flow-error {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid rgb(185 28 28 / 0.3);
+  border-radius: 10px;
+  background: rgb(239 68 68 / 0.08);
+  color: #b91c1c;
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.document-error-link {
+  margin-left: auto;
+  border: 0;
+  padding: 3px 0;
+  background: transparent;
+  color: #b91c1c;
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.document-error-link:focus-visible {
+  outline: 2px solid #b91c1c;
+  outline-offset: 3px;
+}
+
+.document-error-content {
+  max-height: min(60vh, 600px);
+  overflow: auto;
+  margin: 0;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-muted);
+  color: var(--text);
+  font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .document-flow-stage {

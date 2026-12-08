@@ -99,6 +99,14 @@ export class ExtractedValue {
   sourceEvidence?: Array<{ start: number; end: number; quote: string }>;
 
   @Prop({ type: [Object], default: undefined })
+  contextEvidence?: Array<{
+    columnKey: string;
+    value: string | number | boolean;
+    evidence: { start: number; end: number; quote: string };
+    rowIndexes: number[];
+  }>;
+
+  @Prop({ type: [Object], default: undefined })
   reviewCandidates?: Array<{
     value: unknown;
     confidence?: number;

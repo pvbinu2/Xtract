@@ -53,7 +53,7 @@ export type AppConfigPayload = {
   vectorDatabaseApiKeyConfigured?: boolean;
   classificationModel: string;
   classificationReasoningEffort: ReasoningEffort;
-  classificationMode: 'vector' | 'llm' | 'rag';
+  classificationMode: 'vector' | 'llm' | 'rag' | 'auto';
   classificationRagTopK: number;
   classificationLowConfidenceFallbackEnabled: boolean;
   classificationLowConfidenceThreshold: number;

@@ -19,7 +19,57 @@ function hasValue(value) {
   return value !== undefined && value !== null && (typeof value !== 'string' || value.trim() !== '');
 }
 
-async function extractChunkedDocument({ text, fields, indexOptions, extractChunk, batchSize = 2, createIndex = createChunkIndex, log = () => {} }) {
+class TableContextValidationError extends Error {
+  constructor(field, chunk, reason) {
+    super(`Invalid table context evidence for ${field.key} (chunk ${chunk.index + 1}): ${reason}`);
+    this.reason = reason;
+  }
+}
+
+function validateTableContextCandidates(field, columns, chunk, candidates, onInvalid) {
+  const fail = (reason) => { throw new TableContextValidationError(field, chunk, reason); };
+  if (!Array.isArray(candidates)) {
+    if (!onInvalid) fail('expected a candidates array');
+    onInvalid('expected a candidates array');
+    return [];
+  }
+  const columnKeys = new Set(columns.map((column) => column.key));
+  const validate = (candidate) => {
+    if (!candidate || !columnKeys.has(candidate.key) || !hasValue(candidate.value) ||
+      !['string', 'number', 'boolean'].includes(typeof candidate.value) ||
+      (typeof candidate.value === 'number' && !Number.isFinite(candidate.value))) {
+      fail('candidate has an invalid column key or value');
+    }
+    const quote = candidate.evidence;
+    if (typeof quote !== 'string' || !quote.trim() || !chunk.text.includes(quote)) {
+      fail('evidence must be an exact quote from the target chunk');
+    }
+    const value = String(candidate.value).trim();
+    if (!quote.includes(value) || !/[\p{L}\p{N}]/u.test(quote.replace(value, ''))) {
+      fail('evidence must include the exact value and its identifying label');
+    }
+    if (/[\r\n]/.test(quote)) fail('evidence must be contained in one line');
+    const evidence = evidenceFor(chunk, quote);
+    const relativeStart = evidence.start - chunk.start;
+    const lineStart = chunk.text.lastIndexOf('\n', relativeStart - 1) + 1;
+    const nextLine = chunk.text.indexOf('\n', relativeStart);
+    const line = chunk.text.slice(lineStart, nextLine < 0 ? undefined : nextLine);
+    if (line.trimStart().startsWith('|')) fail('evidence must not be a table row');
+    return { key: candidate.key, value: candidate.value, evidence };
+  };
+  // With onInvalid, a bad candidate is skipped so one bad quote cannot fail the document.
+  return candidates.flatMap((candidate) => {
+    try {
+      return [validate(candidate)];
+    } catch (error) {
+      if (!onInvalid || !(error instanceof TableContextValidationError)) throw error;
+      onInvalid(error.reason);
+      return [];
+    }
+  });
+}
+
+async function extractChunkedDocument({ text, fields, indexOptions, extractChunk, extractTableContext, batchSize = 2, createIndex = createChunkIndex, log = () => {} }) {
   if (!Number.isInteger(batchSize) || batchSize < 1 || batchSize > 16) {
     throw new RangeError('Chunk extraction batch size must be an integer between 1 and 16.');
   }
@@ -56,73 +106,174 @@ async function extractChunkedDocument({ text, fields, indexOptions, extractChunk
   let extractionError;
   try {
     const values = [];
-    for (const [fieldIndex, field] of fields.entries()) {
-      const base = { key: field.key, label: field.label, type: field.type };
-      const query = [field.label, field.key.replace(/_/g, ' '), field.description, ...(field.columns || []).map((column) => column.label)].filter(Boolean).join(' ');
-      const retrieved = field.type === 'table' ? chunks : await index.search(query, Math.min(5, chunks.length));
-      const selected = field.type === 'table' ? chunks : [...new Set(retrieved.flatMap((chunk) => [
+    const scalarFields = fields.filter((field) => field.type !== 'table');
+    const tableFields = fields.filter((field) => field.type === 'table');
+    const scalarCandidates = new Map(scalarFields.map((field) => [field.key, []]));
+    const tableCandidates = new Map(tableFields.map((field) => [field.key, []]));
+
+    if (scalarFields.length) {
+      const query = scalarFields.map((field) => [
+        field.label, field.key.replace(/_/g, ' '), field.description,
+      ].filter(Boolean).join(' ')).join(' ');
+      const retrieved = await index.search(query, Math.min(5, chunks.length));
+      const selected = [...new Set(retrieved.flatMap((chunk) => [
         chunks[chunk.index - 1], chunk, chunks[chunk.index + 1],
       ]).filter(Boolean))].sort((a, b) => a.index - b.index);
-      log(`Processing field ${fieldIndex + 1}/${fields.length} (selectedChunks=${selected.length}, table=${field.type === 'table'}).`);
-      const candidates = [];
+      log(`Processing scalar fields (fieldCount=${scalarFields.length}, selectedChunks=${selected.length}).`);
       const visited = new Set();
-      const processResult = (chunk, result) => {
+      const allScalarKeys = new Set(scalarFields.map((field) => field.key));
+      const fieldsByKey = new Map(scalarFields.map((field) => [field.key, field]));
+      const processResult = (chunk, result, targetKeys = allScalarKeys) => {
         addMetrics(metrics, result.metrics);
-        if (field.type === 'table') {
-          if (!Array.isArray(result.value)) throw new Error(`Invalid table extraction result for ${field.key}.`);
-          let nextEvidenceOffset = 0;
-          for (const row of result.value) {
-            if (!row || typeof row.value !== 'object' || Array.isArray(row.value) || row.value === null) {
-              throw new Error(`Invalid table row for ${field.key}.`);
-            }
-            const evidence = evidenceFor(chunk, row.evidence, nextEvidenceOffset);
-            nextEvidenceOffset = evidence.end - chunk.start;
-            candidates.push({ value: row.value, evidence, confidence: result.confidence });
+        if (!Array.isArray(result.values)) throw new Error('Invalid scalar extraction result.');
+        const seen = new Set();
+        for (const extracted of result.values) {
+          if (!extracted || !fieldsByKey.has(extracted.key) || seen.has(extracted.key)) {
+            throw new Error('Invalid scalar field in chunk extraction result.');
           }
-        } else if (hasValue(result.value)) {
-          candidates.push({ value: result.value, evidence: evidenceFor(chunk, result.evidence), confidence: result.confidence });
+          seen.add(extracted.key);
+          if (!hasValue(extracted.value)) continue;
+          if (typeof extracted.value === 'object') throw new Error(`Invalid scalar value for ${extracted.key}.`);
+          if (targetKeys.has(extracted.key)) {
+            scalarCandidates.get(extracted.key).push({
+              value: extracted.value,
+              evidence: evidenceFor(chunk, extracted.evidence),
+              confidence: extracted.confidence,
+            });
+          }
         }
+        if (seen.size !== scalarFields.length) throw new Error('Scalar chunk result omitted one or more requested fields.');
       };
-      const processChunks = async (items) => {
+      const processChunks = async (items, targetKeys = allScalarKeys) => {
         for (let offset = 0; offset < items.length; offset += batchSize) {
           const batch = items.slice(offset, offset + batchSize);
           const results = await Promise.allSettled(batch.map((chunk) => {
             visited.add(chunk.index);
-            log(`Processing field ${fieldIndex + 1}/${fields.length}, chunk ${chunk.index + 1}/${chunks.length}.`);
-            return Promise.resolve().then(() => extractChunk(field, chunk));
+            log(`Processing scalar fields, chunk ${chunk.index + 1}/${chunks.length}.`);
+            return Promise.resolve().then(() => extractChunk({ type: 'scalar', fields: scalarFields }, chunk));
           }));
           const failure = results.find((result) => result.status === 'rejected');
           if (failure) throw failure.reason;
-          results.forEach((result, index) => processResult(batch[index], result.value));
+          results.forEach((result, index) => processResult(batch[index], result.value, targetKeys));
         }
       };
       await processChunks(selected);
-      if (field.type !== 'table' && !candidates.length) {
-        log(`No candidates in selected chunks for field ${fieldIndex + 1}; scanning remaining chunks.`);
-        await processChunks(chunks.filter((chunk) => !visited.has(chunk.index)));
+      const missingKeys = new Set(scalarFields
+        .filter((field) => scalarCandidates.get(field.key).length === 0)
+        .map((field) => field.key));
+      if (missingKeys.size) {
+        log(`No candidates in selected chunks for ${missingKeys.size} scalar field(s); scanning remaining chunks.`);
+        const remaining = chunks.filter((chunk) => !visited.has(chunk.index));
+        await processChunks(remaining, missingKeys);
       }
-      log(`Processed field ${fieldIndex + 1}/${fields.length} (visitedChunks=${visited.size}, candidates=${candidates.length}).`);
-
-      if (field.type === 'table') {
-        candidates.sort((a, b) => a.evidence.start - b.evidence.start);
-        values.push({ ...base, value: candidates.map((candidate) => candidate.value), sourceEvidence: candidates.map((candidate) => candidate.evidence) });
-      } else {
-        const unique = new Map();
-        for (const candidate of candidates) {
-          const key = JSON.stringify(candidate.value);
-          if (!unique.has(key)) unique.set(key, candidate);
-        }
-        if (unique.size > 1) {
-          values.push({ ...base, value: '', confidence: 0, needsReview: true, reviewCandidates: [...unique.values()] });
-        } else if (unique.size === 1) {
-          const candidate = unique.values().next().value;
-          values.push({ ...base, value: candidate.value, confidence: candidate.confidence, sourceEvidence: [candidate.evidence] });
-        } else {
-          values.push({ ...base, value: '', confidence: 0 });
-        }
-      }
+      log(`Processed scalar fields (visitedChunks=${visited.size}, missingFields=${missingKeys.size}).`);
     }
-    return { values, metrics, embeddingMetrics: index.metrics };
+
+    for (const [fieldIndex, field] of tableFields.entries()) {
+      const base = { key: field.key, label: field.label, type: field.type };
+      const query = [
+        field.label,
+        field.key.replace(/_/g, ' '),
+        field.description,
+        ...(field.columns || []).flatMap((column) => [
+          column.label,
+          column.key.replace(/_/g, ' '),
+          column.description,
+        ]),
+      ].filter(Boolean).join(' ');
+      const retrieved = await index.search(query, Math.min(5, chunks.length));
+      const selected = [...new Set(retrieved.flatMap((chunk) => [
+        chunks[chunk.index - 1], chunk, chunks[chunk.index + 1],
+      ]).filter(Boolean))].sort((a, b) => a.index - b.index);
+      log(`Processing table field ${fieldIndex + 1}/${tableFields.length} (selectedChunks=${selected.length}).`);
+      for (let offset = 0; offset < selected.length; offset += batchSize) {
+        const batch = selected.slice(offset, offset + batchSize);
+        const results = await Promise.allSettled(batch.map((chunk) => {
+          log(`Processing table field ${fieldIndex + 1}/${tableFields.length}, chunk ${chunk.index + 1}/${chunks.length}.`);
+          return Promise.resolve().then(() => extractChunk({ type: 'table', field }, chunk));
+        }));
+        const failure = results.find((result) => result.status === 'rejected');
+        if (failure) throw failure.reason;
+        results.forEach((result, index) => {
+          const { value } = result.value;
+          addMetrics(metrics, result.value.metrics);
+          if (!Array.isArray(value)) throw new Error(`Invalid table extraction result for ${field.key}.`);
+          let nextEvidenceOffset = 0;
+          for (const row of value) {
+            if (!row || typeof row.value !== 'object' || Array.isArray(row.value) || row.value === null) {
+              throw new Error(`Invalid table row for ${field.key}.`);
+            }
+            const evidence = evidenceFor(batch[index], row.evidence, nextEvidenceOffset);
+            nextEvidenceOffset = evidence.end - batch[index].start;
+            tableCandidates.get(field.key).push({ value: row.value, evidence });
+          }
+        });
+      }
+      const candidates = tableCandidates.get(field.key).sort((a, b) => a.evidence.start - b.evidence.start);
+      const rows = candidates.map((candidate) => candidate.value);
+      const columns = (field.columns || []).filter((column) => rows.some((row) => !hasValue(row[column.key])));
+      const contextEvidence = [];
+      if (extractTableContext && columns.length && rows.length) {
+        const contextChunks = [...new Set([chunks[0], ...selected])].sort((a, b) => a.index - b.index);
+        const contextCandidates = new Map(columns.map((column) => [column.key, []]));
+        log(`Processing table context for field ${fieldIndex + 1}/${tableFields.length} (selectedChunks=${contextChunks.length}).`);
+        for (let offset = 0; offset < contextChunks.length; offset += batchSize) {
+          const batch = contextChunks.slice(offset, offset + batchSize);
+          const results = await Promise.allSettled(batch.map((chunk) =>
+            Promise.resolve().then(() => extractTableContext(field, columns, chunk))));
+          const failure = results.find((result) => result.status === 'rejected');
+          if (failure) throw failure.reason;
+          results.forEach((result, index) => {
+            addMetrics(metrics, result.value.metrics);
+            for (const candidate of validateTableContextCandidates(field, columns, batch[index], result.value.candidates,
+              (reason) => log(`Dropped invalid table context candidate for ${field.key}, chunk ${batch[index].index + 1}: ${reason}.`))) {
+              contextCandidates.get(candidate.key).push({ value: candidate.value, evidence: candidate.evidence });
+            }
+          });
+        }
+        for (const column of columns) {
+          const found = contextCandidates.get(column.key);
+          const unique = new Map(found.map((candidate) => [String(candidate.value).trim(), candidate]));
+          if (unique.size !== 1) continue;
+          const [normalizedValue, candidate] = unique.entries().next().value;
+          if (rows.some((row) => hasValue(row[column.key]) && String(row[column.key]).trim() !== normalizedValue)) continue;
+          const rowIndexes = [];
+          rows.forEach((row, index) => {
+            if (!hasValue(row[column.key])) {
+              row[column.key] = candidate.value;
+              rowIndexes.push(index);
+            }
+          });
+          if (rowIndexes.length) contextEvidence.push({ columnKey: column.key, value: candidate.value, evidence: candidate.evidence, rowIndexes });
+        }
+      }
+      values.push({
+        ...base,
+        value: rows,
+        sourceEvidence: candidates.map((candidate) => candidate.evidence),
+        ...(contextEvidence.length ? { contextEvidence } : {}),
+      });
+    }
+
+    const scalarValues = scalarFields.map((field) => {
+      const base = { key: field.key, label: field.label, type: field.type };
+      const unique = new Map();
+      for (const candidate of scalarCandidates.get(field.key)) {
+        const key = JSON.stringify(candidate.value);
+        if (!unique.has(key)) unique.set(key, candidate);
+      }
+      if (unique.size > 1) {
+        return { ...base, value: '', confidence: 0, needsReview: true, reviewCandidates: [...unique.values()] };
+      }
+      if (unique.size === 1) {
+        const candidate = unique.values().next().value;
+        return { ...base, value: candidate.value, confidence: candidate.confidence, sourceEvidence: [candidate.evidence] };
+      }
+      return { ...base, value: '', confidence: 0 };
+    });
+    const valuesByKey = new Map([...scalarValues, ...values].map((value) => [value.key, value]));
+    const orderedValues = fields.map((field) => valuesByKey.get(field.key));
+    return { values: orderedValues, metrics, embeddingMetrics: index.metrics };
   } catch (error) {
     extractionError = error;
     throw error;
@@ -139,4 +290,4 @@ async function extractChunkedDocument({ text, fields, indexOptions, extractChunk
   }
 }
 
-module.exports = { extractChunkedDocument };
+module.exports = { extractChunkedDocument, validateTableContextCandidates, TableContextValidationError };

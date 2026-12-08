@@ -58,7 +58,7 @@ export class ConfigurationController {
       vectorDatabaseApiKey?: string;
       classificationModel?: string;
       classificationReasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh';
-      classificationMode?: 'vector' | 'llm' | 'rag';
+      classificationMode?: 'vector' | 'llm' | 'rag' | 'auto';
       classificationRagTopK?: number;
       classificationLowConfidenceFallbackEnabled?: boolean;
       classificationLowConfidenceThreshold?: number;

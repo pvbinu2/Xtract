@@ -11,7 +11,7 @@ const { attachBoundingBoxes } = require('../pdfBoundingBox');
 const { isExcelDocument, parseWorkbook } = require('../workbook');
 const { extractDocumentContent, extractDocumentSpatialItems, extractDocumentText } = require('../documentText');
 const { withOpenAIRetry } = require('../openaiRetry');
-const { extractChunkedDocument } = require('../chunkedExtraction');
+const { extractChunkedDocument, validateTableContextCandidates, TableContextValidationError } = require('../chunkedExtraction');
 const { shouldRouteToChunkExtraction } = require('../chunkRouting');
 const {
   ObjectId,
@@ -532,6 +532,138 @@ async function extractChunkField(document, documentType, field, chunk, aiOptions
   };
 }
 
+async function extractChunkScalars(document, documentType, fields, chunk, aiOptions, textSourceLabel) {
+  const schema = JSON.stringify(schemaForFields(fields));
+  if (schema.length > 12000) throw new Error('Combined scalar schema exceeds the chunk extraction limit.');
+  async function request(requestedFields, issues, previous) {
+    const correction = issues
+      ? `\nVerification issues: ${JSON.stringify(issues)}\nPrevious extraction: ${JSON.stringify(previous)}\nCorrect the result using only the chunk and provide exact evidence.`
+      : '';
+    const prompt = [
+      `Extract the scalar fields from this part of a ${documentType.name} document.`,
+      'Return JSON only. Extract only values found in the target chunk; surrounding context is for interpretation only.',
+      'Return every field in the schema exactly once. Use an empty string and empty evidence when a value is absent. Do not infer missing values.',
+      'Evidence for a non-empty value must be an exact, contiguous quote from the target chunk, not a paraphrase.',
+      ...(chunk.contextBefore ? [`Context before the target chunk:\n${chunk.contextBefore}`] : []),
+      ...(chunk.contextAfter ? [`Context after the target chunk:\n${chunk.contextAfter}`] : []),
+      'Return this shape: {"fields":[{"key":"field_key","value":"extracted value","evidence":"exact source quote or empty string","confidence":0.9}]}',
+      `Schema: ${JSON.stringify(schemaForFields(requestedFields))}`,
+      `Target chunk:\n${chunk.text}`,
+    ].join('\n');
+    if (prompt.length + correction.length > 24000) throw new Error('Combined scalar chunk extraction prompt exceeds the request budget.');
+    const response = await createJsonResponse(
+      [{ type: 'input_text', text: prompt + correction }],
+      aiOptions,
+      `Chunk extraction for document ${document._id || document.fileName}`,
+    );
+    if (!response) throw new Error('An AI provider must be configured for chunked extraction.');
+    const parsed = parseJsonObject(response.outputText);
+    if (!Array.isArray(parsed.fields)) throw new Error('Missing fields in scalar chunk response.');
+    const requestedByKey = new Map(requestedFields.map((field) => [field.key, field]));
+    const extractedByKey = new Map();
+    for (const extracted of parsed.fields) {
+      if (!extracted || !requestedByKey.has(extracted.key) || extractedByKey.has(extracted.key) ||
+        !Object.prototype.hasOwnProperty.call(extracted, 'value') ||
+        (extracted.value !== null && typeof extracted.value === 'object')) {
+        throw new Error('Invalid scalar field in chunk response.');
+      }
+      extractedByKey.set(extracted.key, extracted);
+    }
+    if (extractedByKey.size !== requestedFields.length) throw new Error('Scalar chunk response omitted one or more requested fields.');
+    return {
+      values: requestedFields.map((field) => {
+        const extracted = extractedByKey.get(field.key);
+        return {
+          key: field.key,
+          value: extracted.value ?? '',
+          evidence: extracted.evidence,
+          confidence: typeof extracted.confidence === 'number' && extracted.confidence >= 0 && extracted.confidence <= 1
+            ? extracted.confidence : undefined,
+        };
+      }),
+      metrics: processingMetricsFromResponse(response.raw, response.model),
+    };
+  }
+
+  let result = await request(fields);
+  let metrics = result.metrics;
+  if (documentType.extractionVerification) {
+    for (const field of fields) {
+      const fieldValue = result.values.find((item) => item.key === field.key);
+      if (JSON.stringify(schemaForFields([field])).length + chunk.text.length + JSON.stringify(fieldValue.value).length > 20000) {
+        throw new Error(`Chunk verification input for ${field.key} exceeds the request budget.`);
+      }
+      const verification = await verifyExtractionWithOpenAI({
+        aiOptions,
+        document,
+        documentType,
+        selectedFields: [field],
+        values: [{
+          key: field.key,
+          label: field.label,
+          type: field.type,
+          value: fieldValue.value,
+          confidence: fieldValue.confidence,
+        }],
+        useOcr: true,
+        documentText: chunk.text,
+        textSourceLabel,
+      });
+      metrics = combineMetrics(metrics, verification.metrics);
+      if (verification.needsCorrection) {
+        const correction = await request([field], verification.issues, [fieldValue]);
+        metrics = combineMetrics(metrics, correction.metrics);
+        result.values = result.values.map((item) => item.key === field.key ? correction.values[0] : item);
+      }
+    }
+  }
+  return { values: result.values, metrics };
+}
+
+async function extractTableContext(document, documentType, field, columns, chunk, aiOptions, log) {
+  const schema = JSON.stringify(schemaForFields([{ ...field, columns }]));
+  if (schema.length > 12000) throw new Error(`Schema for ${field.key} exceeds the chunk extraction limit.`);
+  const prompt = [
+    `Find document-wide facts relevant to columns of ${field.label} in this ${documentType.name} document.`,
+    'Return JSON only. Include a candidate only if the target chunk clearly identifies it as document-level information, such as a client named in the contract header, and it applies to all rows of this table.',
+    'Do not infer scope or use values from a table row, a section, an example, another party, or an ambiguous label. Return no candidate if unsure.',
+    'Each evidence quote must be an exact substring of one non-table line in the target chunk, containing both the identifying label and the exact value. Do not return table lines.',
+    'Return this shape: {"candidates":[{"key":"column_key","value":"exact value","evidence":"exact source quote"}]}. Return an empty candidates array when no facts qualify.',
+    `Schema: ${schema}`,
+    `Target chunk:\n${chunk.text}`,
+  ].join('\n');
+  let issue;
+  let metrics;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const correction = issue
+      ? `\nThe previous response was invalid: ${issue}. Correct it using only the target chunk. Return an empty candidates array if no evidence qualifies.`
+      : '';
+    if (prompt.length + correction.length > 24000) throw new Error(`Table context prompt for ${field.key} exceeds the request budget.`);
+    const response = await createJsonResponse(
+      [{ type: 'input_text', text: prompt + correction }],
+      aiOptions,
+      `Table context extraction for document ${document._id || document.fileName}`,
+    );
+    if (!response) throw new Error('An AI provider must be configured for chunked extraction.');
+    const responseMetrics = processingMetricsFromResponse(response.raw, response.model);
+    metrics = metrics ? combineMetrics(metrics, responseMetrics) : responseMetrics;
+    const parsed = parseJsonObject(response.outputText);
+    try {
+      validateTableContextCandidates(field, columns, chunk, parsed?.candidates);
+      return { candidates: parsed.candidates, metrics };
+    } catch (error) {
+      if (!(error instanceof TableContextValidationError)) throw error;
+      if (attempt === 1) {
+        // Invalid candidates are dropped by the caller instead of failing the document.
+        log(`Table context extraction for ${field.key}, chunk ${chunk.index + 1} still invalid after retry: ${error.reason}.`);
+        return { candidates: Array.isArray(parsed?.candidates) ? parsed.candidates : [], metrics };
+      }
+      issue = error.reason;
+      log(`Retrying table context extraction for ${field.key}, chunk ${chunk.index + 1}: ${issue}.`);
+    }
+  }
+}
+
 async function extractChunkedValues(document, documentType, documentText, textMode, aiOptions, index, batchSize, context) {
   if (providerName(aiOptions) !== 'ollama' && !getOpenAI(aiOptions)) {
     throw new Error('An AI provider must be configured for chunked extraction.');
@@ -551,10 +683,17 @@ async function extractChunkedValues(document, documentType, documentText, textMo
       documentId: String(document._id),
       embeddingOptions: { ...aiOptions, aiProvider: 'openai', apiKey: aiOptions.openAiApiKey },
     },
-    extractChunk: (field, chunk) => extractChunkField(
-      document, documentType, field, chunk, requestOptions,
-      textMode === 'markdown' ? 'Docling markdown' : 'locally extracted OCR/text',
-    ),
+    extractChunk: (operation, chunk) => operation.type === 'table'
+      ? extractChunkField(
+        document, documentType, operation.field, chunk, requestOptions,
+        textMode === 'markdown' ? 'Docling markdown' : 'locally extracted OCR/text',
+      )
+      : extractChunkScalars(
+        document, documentType, operation.fields, chunk, requestOptions,
+        textMode === 'markdown' ? 'Docling markdown' : 'locally extracted OCR/text',
+      ),
+    extractTableContext: (field, columns, chunk) =>
+      extractTableContext(document, documentType, field, columns, chunk, requestOptions, (message) => context.warn(message)),
   });
   return { ...result, spatialItems: await extractDocumentSpatialItems(document.filePath) };
 }

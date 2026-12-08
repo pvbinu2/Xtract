@@ -107,7 +107,7 @@ export class ConfigurationService {
       vectorDatabaseEndpoint: config?.vectorDatabaseEndpoint?.trim() || defaults.vectorDatabaseEndpoint,
       classificationModel: config?.classificationModel || defaults.classificationModel,
       classificationReasoningEffort: config?.classificationReasoningEffort || defaults.classificationReasoningEffort,
-      classificationMode: ['vector', 'llm', 'rag'].includes(config?.classificationMode || '')
+      classificationMode: ['vector', 'llm', 'rag', 'auto'].includes(config?.classificationMode || '')
         ? config?.classificationMode
         : defaults.classificationMode,
       classificationRagTopK: Math.min(50, Math.max(1, Number(config?.classificationRagTopK) || defaults.classificationRagTopK)),
@@ -220,7 +220,7 @@ export class ConfigurationService {
     vectorDatabaseApiKey?: string;
     classificationModel?: string;
     classificationReasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh';
-    classificationMode?: 'vector' | 'llm' | 'rag';
+    classificationMode?: 'vector' | 'llm' | 'rag' | 'auto';
     classificationRagTopK?: number;
     classificationLowConfidenceFallbackEnabled?: boolean;
     classificationLowConfidenceThreshold?: number;
@@ -255,7 +255,7 @@ export class ConfigurationService {
       ? config.aiProvider
       : 'openai';
     const embeddingProvider = config.embeddingProvider === 'ollama' ? 'ollama' : 'openai';
-    const classificationMode = ['vector', 'llm', 'rag'].includes(config.classificationMode || '')
+    const classificationMode = ['vector', 'llm', 'rag', 'auto'].includes(config.classificationMode || '')
       ? config.classificationMode
       : 'vector';
     const classificationRagTopK = Math.min(50, Math.max(1, Number(config.classificationRagTopK) || 5));

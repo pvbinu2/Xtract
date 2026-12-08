@@ -23,7 +23,7 @@ test('searches every embedding-window chunk and lets the LLM choose from all ret
     async ensureCollection() {}
     async search(vector) {
       searched.push(vector[0]);
-      return [{ id: vector[0], score: 0.9, payload: { documentTypeId: vector[0] === 2 ? lastId : firstId } }];
+      return [{ id: vector[0], score: vector[0] === 2 ? 0.7 : 0.99, payload: { documentTypeId: vector[0] === 2 ? lastId : firstId } }];
     }
   }
   require.cache[commonPath] = { id: commonPath, filename: commonPath, loaded: true, exports: { ...common, QdrantVectorDatabase: Database } };
@@ -102,6 +102,12 @@ test('searches every embedding-window chunk and lets the LLM choose from all ret
     assert.ok(vectors.every((vector) => vector.method === 'rag' && vector.documentType._id === lastId));
     assert.equal(maxActiveChat, 1);
 
+    const autoLarge = await classifyDocument({ _id: firstId, fileName: 'file.pdf' }, types, {
+      ...vectorOptions, classificationMode: 'auto',
+    });
+    assert.equal(autoLarge.method, 'rag');
+    assert.equal(autoLarge.documentType._id, lastId);
+
     sections.length = 0;
     embeddingRequests.length = 0;
     const llm = await classifyDocument({ _id: firstId, fileName: 'file.pdf' }, types, {
@@ -130,6 +136,124 @@ test('searches every embedding-window chunk and lets the LLM choose from all ret
       aiProvider: 'ollama', embeddingProvider: 'ollama', classificationMode: 'vector',
       preparedText: 'document', ollamaBaseUrl: 'http://example.test',
     }), /Vector classification failed: Ollama embedding request failed \(503\)/);
+  } finally {
+    global.fetch = previousFetch;
+    if (originalCommon) require.cache[commonPath] = originalCommon;
+    else delete require.cache[commonPath];
+    if (originalBlob) require.cache[blobPath] = originalBlob;
+    else delete require.cache[blobPath];
+    if (originalConfiguration) require.cache[configurationPath] = originalConfiguration;
+    else delete require.cache[configurationPath];
+    if (originalConcurrency) require.cache[concurrencyPath] = originalConcurrency;
+    else delete require.cache[concurrencyPath];
+    delete require.cache[require.resolve('./classifier')];
+  }
+});
+
+test('Auto uses distinct vector scores or falls back to the existing RAG flow', async () => {
+  const firstId = '0123456789abcdef01234567';
+  const secondId = 'abcdef0123456789abcdef01';
+  const thirdId = 'fedcba9876543210fedcba98';
+  const types = [firstId, secondId, thirdId].map((id, index) => ({
+    _id: id, name: `Type ${index}`, category: 'A', finalized: true,
+    includeInClassification: true, sampleFiles: [`${index}.pdf`],
+  }));
+  const hit = (id, score, point = id) => ({ id: point, score, payload: { documentTypeId: id } });
+  let hits = [];
+  let limits = [];
+  let prompts = [];
+  class Database {
+    async ensureCollection() {}
+    async search(_vector, limit) {
+      limits.push(limit);
+      return hits.slice(0, limit);
+    }
+  }
+  require.cache[commonPath] = { id: commonPath, filename: commonPath, loaded: true, exports: { ...common, QdrantVectorDatabase: Database } };
+  require.cache[blobPath] = { id: blobPath, filename: blobPath, loaded: true, exports: { isConfigured: () => true } };
+  require.cache[configurationPath] = { id: configurationPath, filename: configurationPath, loaded: true, exports: { getConfiguration: async () => ({}) } };
+  delete require.cache[concurrencyPath];
+  delete require.cache[require.resolve('./classifier')];
+  const previousFetch = global.fetch;
+  global.fetch = async (url, request) => {
+    if (url.endsWith('/api/embed')) {
+      return { ok: true, json: async () => ({ embeddings: [[1]], prompt_eval_count: 7 }) };
+    }
+    const prompt = JSON.parse(request.body).messages[0].content;
+    prompts.push(prompt);
+    return { ok: true, json: async () => ({
+      message: { content: JSON.stringify({ documentTypeId: firstId, score: 0.8, justification: 'Evidence.' }) },
+      prompt_eval_count: 5, eval_count: 3,
+    }) };
+  };
+  try {
+    const { classifyDocument } = require('./classifier');
+    const options = {
+      aiProvider: 'ollama', embeddingProvider: 'ollama', classificationMode: 'auto',
+      ragTopK: 2, preparedText: 'document', ollamaBaseUrl: 'http://example.test',
+    };
+    const classify = () => classifyDocument({ _id: firstId, fileName: 'file.pdf' }, types, options);
+    for (const [top, next, method] of [
+      [0.9, 0.5, 'rag'],
+      [0.9001, 0.7001, 'vector'],
+      [0.95, 0.7501, 'rag'],
+      [0.95, 0.75, 'vector'],
+      [0.95, 0.74, 'vector'],
+    ]) {
+      hits = [hit(firstId, top), hit(secondId, next)];
+      prompts = [];
+      const result = await classify();
+      assert.equal(result.method, method, `scores ${top}, ${next}`);
+      assert.equal(prompts.length, method === 'vector' ? 0 : 1);
+      assert.equal(result.documentType._id, firstId);
+      assert.equal(result.embeddingMetrics.inputTokens, 14);
+      if (method === 'rag') assert.equal(result.classificationMetrics.inputTokens, 5);
+    }
+
+    hits = [hit(firstId, 0.95), hit(firstId, 0.94, 'duplicate')];
+    prompts = [];
+    assert.equal((await classify()).method, 'vector');
+    assert.equal(prompts.length, 0);
+
+    hits = [
+      ...Array.from({ length: 8 }, (_, index) => hit(firstId, 0.98 - index / 1000, `same-${index}`)),
+      hit('ineligible', 0.96),
+      hit(secondId, 0.9),
+      hit(thirdId, 0.7),
+    ];
+    limits = [];
+    prompts = [];
+    const ambiguous = await classify();
+    assert.equal(ambiguous.method, 'rag');
+    assert.deepEqual(limits, [6, 12]);
+    assert.deepEqual(ambiguous.classificationCandidates.map((candidate) => candidate.documentTypeId), [firstId, secondId]);
+    assert.match(prompts[0], new RegExp(secondId));
+    assert.doesNotMatch(prompts[0], new RegExp(thirdId));
+
+    limits = [];
+    const onlyType = await classifyDocument({ _id: firstId, fileName: 'file.pdf' }, [types[0]], options);
+    assert.equal(onlyType.method, 'vector');
+    assert.deepEqual(limits, [6]);
+
+    options.lowConfidenceFallbackEnabled = true;
+    options.lowConfidenceThreshold = 99;
+    prompts = [];
+    const lowConfidence = await classify();
+    assert.equal(lowConfidence.method, 'llm');
+    assert.match(prompts[0], new RegExp(thirdId));
+    assert.equal(lowConfidence.classificationCandidates, undefined);
+    delete options.lowConfidenceFallbackEnabled;
+
+    hits = [];
+    await assert.rejects(classify(), /RAG classification returned no trained document types/);
+
+    hits = Array.from({ length: 10000 }, (_, index) => hit(firstId, 0.99, `same-${index}`));
+    limits = [];
+    assert.equal((await classify()).method, 'rag');
+    assert.equal(limits.at(-1), 10000);
+
+    global.fetch = async () => ({ ok: false, status: 503, text: async () => 'service unavailable' });
+    await assert.rejects(classify(), /Vector classification failed: Ollama embedding request failed \(503\)/);
   } finally {
     global.fetch = previousFetch;
     if (originalCommon) require.cache[commonPath] = originalCommon;
