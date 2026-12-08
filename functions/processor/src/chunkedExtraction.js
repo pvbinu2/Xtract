@@ -26,11 +26,15 @@ class TableContextValidationError extends Error {
   }
 }
 
-function validateTableContextCandidates(field, columns, chunk, candidates) {
+function validateTableContextCandidates(field, columns, chunk, candidates, onInvalid) {
   const fail = (reason) => { throw new TableContextValidationError(field, chunk, reason); };
-  if (!Array.isArray(candidates)) fail('expected a candidates array');
+  if (!Array.isArray(candidates)) {
+    if (!onInvalid) fail('expected a candidates array');
+    onInvalid('expected a candidates array');
+    return [];
+  }
   const columnKeys = new Set(columns.map((column) => column.key));
-  return candidates.map((candidate) => {
+  const validate = (candidate) => {
     if (!candidate || !columnKeys.has(candidate.key) || !hasValue(candidate.value) ||
       !['string', 'number', 'boolean'].includes(typeof candidate.value) ||
       (typeof candidate.value === 'number' && !Number.isFinite(candidate.value))) {
@@ -52,6 +56,16 @@ function validateTableContextCandidates(field, columns, chunk, candidates) {
     const line = chunk.text.slice(lineStart, nextLine < 0 ? undefined : nextLine);
     if (line.trimStart().startsWith('|')) fail('evidence must not be a table row');
     return { key: candidate.key, value: candidate.value, evidence };
+  };
+  // With onInvalid, a bad candidate is skipped so one bad quote cannot fail the document.
+  return candidates.flatMap((candidate) => {
+    try {
+      return [validate(candidate)];
+    } catch (error) {
+      if (!onInvalid || !(error instanceof TableContextValidationError)) throw error;
+      onInvalid(error.reason);
+      return [];
+    }
   });
 }
 
@@ -211,7 +225,8 @@ async function extractChunkedDocument({ text, fields, indexOptions, extractChunk
           if (failure) throw failure.reason;
           results.forEach((result, index) => {
             addMetrics(metrics, result.value.metrics);
-            for (const candidate of validateTableContextCandidates(field, columns, batch[index], result.value.candidates)) {
+            for (const candidate of validateTableContextCandidates(field, columns, batch[index], result.value.candidates,
+              (reason) => log(`Dropped invalid table context candidate for ${field.key}, chunk ${batch[index].index + 1}: ${reason}.`))) {
               contextCandidates.get(candidate.key).push({ value: candidate.value, evidence: candidate.evidence });
             }
           });

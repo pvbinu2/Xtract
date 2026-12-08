@@ -249,10 +249,11 @@ test('routes large prepared text through the separate chunk worker', async () =>
     outputs.clear();
     await registrations.get('extractDocument').handler({ documentId: String(document._id) }, context);
     await registrations.get('chunkExtractDocument').handler(JSON.parse([...outputs.values()][0]), context);
-    assert.equal(document.status, 'failed');
+    assert.equal(document.status, 'extraction_completed');
     assert.equal(contextAttempts, 2);
-    assert.match(document.error, /Invalid table context evidence.*chunk 1.*identifying label/);
-    assert.ok(!document.error.includes('ACME'));
+    assert.equal(document.extractedData[0].value[0].client, '');
+    assert.equal(document.extractedData[0].contextEvidence, undefined);
+    assert.ok(warnings.some((message) => message.includes('still invalid after retry') && !message.includes('ACME')));
 
     global.fetch = async () => ({ ok: true, json: async () => ({
       model: 'test', message: { content: 'sensitive invalid response' },

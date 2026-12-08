@@ -652,7 +652,12 @@ async function extractTableContext(document, documentType, field, columns, chunk
       validateTableContextCandidates(field, columns, chunk, parsed?.candidates);
       return { candidates: parsed.candidates, metrics };
     } catch (error) {
-      if (!(error instanceof TableContextValidationError) || attempt === 1) throw error;
+      if (!(error instanceof TableContextValidationError)) throw error;
+      if (attempt === 1) {
+        // Invalid candidates are dropped by the caller instead of failing the document.
+        log(`Table context extraction for ${field.key}, chunk ${chunk.index + 1} still invalid after retry: ${error.reason}.`);
+        return { candidates: Array.isArray(parsed?.candidates) ? parsed.candidates : [], metrics };
+      }
       issue = error.reason;
       log(`Retrying table context extraction for ${field.key}, chunk ${chunk.index + 1}: ${issue}.`);
     }

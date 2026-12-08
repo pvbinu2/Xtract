@@ -243,7 +243,7 @@ test('accepts a labeled exact quote within a longer source line', async () => {
   assert.equal(text.slice(evidence.start, evidence.end), 'Client: ACME');
 });
 
-test('rejects invalid table context evidence and keys', async () => {
+test('drops invalid table context candidates instead of failing the document', async () => {
   const field = { key: 'transactions', label: 'Transactions', type: 'table', columns: [{ key: 'client', label: 'Client' }] };
   for (const candidate of [
     { key: 'client', value: 'ACME', evidence: 'Client: invented ACME' },
@@ -251,24 +251,44 @@ test('rejects invalid table context evidence and keys', async () => {
     { key: 'client', value: 'ACME', evidence: '| ACME |' },
     { key: 'client', value: 'ACME', evidence: 'ACME' },
     { key: 'client', value: 'ACME', evidence: 'Client: ACME\n| ACME |' },
+    { key: 'client', value: 'ACME', evidence: 'Client:\nACME' },
     { key: 'unknown', value: 'ACME', evidence: 'Client: ACME' },
   ]) {
-    await assert.rejects(extractChunkedDocument({
+    const logs = [];
+    const result = await extractChunkedDocument({
       text: 'Client: ACME\n| ACME |\nROW', fields: [field], createIndex: fakeIndex([0]).create,
+      log: (message) => logs.push(message),
       extractChunk: async () => ({ value: [{ value: { client: '' }, evidence: 'ROW' }], metrics }),
       extractTableContext: async () => ({ candidates: [candidate], metrics }),
-    }), /table context|not found/);
+    });
+    assert.equal(result.values[0].value[0].client, '');
+    assert.ok(logs.some((message) => message.startsWith('Dropped invalid table context candidate')));
   }
+
+  const result = await extractChunkedDocument({
+    text: 'Client: ACME\nROW', fields: [field], createIndex: fakeIndex([0]).create,
+    extractChunk: async () => ({ value: [{ value: { client: '' }, evidence: 'ROW' }], metrics }),
+    extractTableContext: async () => ({
+      candidates: [{ key: 'client', value: 'ACME', evidence: 'Client:\nACME' }, { key: 'client', value: 'ACME', evidence: 'Client: ACME' }],
+      metrics,
+    }),
+  });
+  assert.equal(result.values[0].value[0].client, 'ACME');
 });
 
-test('rejects partial quotes taken from table rows', async () => {
-  await assert.rejects(extractChunkedDocument({
-    text: '| Client: ACME | trade |\nROW',
-    fields: [{ key: 'transactions', label: 'Transactions', type: 'table', columns: [{ key: 'client', label: 'Client' }] }],
-    createIndex: fakeIndex([0]).create,
-    extractChunk: async () => ({ value: [{ value: { client: '' }, evidence: 'ROW' }], metrics }),
-    extractTableContext: async () => ({ candidates: [{ key: 'client', value: 'ACME', evidence: 'Client: ACME' }], metrics }),
-  }), /evidence must not be a table row/);
+test('drops table row quotes and malformed candidate lists', async () => {
+  const field = { key: 'transactions', label: 'Transactions', type: 'table', columns: [{ key: 'client', label: 'Client' }] };
+  for (const [text, candidates] of [
+    ['| Client: ACME | trade |\nROW', [{ key: 'client', value: 'ACME', evidence: 'Client: ACME' }]],
+    ['Client: ACME\nROW', 'none'],
+  ]) {
+    const result = await extractChunkedDocument({
+      text, fields: [field], createIndex: fakeIndex([0]).create,
+      extractChunk: async () => ({ value: [{ value: { client: '' }, evidence: 'ROW' }], metrics }),
+      extractTableContext: async () => ({ candidates, metrics }),
+    });
+    assert.equal(result.values[0].value[0].client, '');
+  }
 });
 
 test('preserves non-empty false and zero cells without a context request', async () => {
