@@ -9,6 +9,7 @@ const { randomUUID } = require('crypto');
 const OpenAI = require('openai');
 const { attachBoundingBoxes } = require('../pdfBoundingBox');
 const { isExcelDocument, parseWorkbook } = require('../workbook');
+const { workbookCellLocations } = require('../tableCellLocations');
 const { extractDocumentContent, extractDocumentSpatialItems, extractDocumentText } = require('../documentText');
 const { withOpenAIRetry } = require('../openaiRetry');
 const { extractChunkedDocument, validateTableContextCandidates, TableContextValidationError } = require('../chunkedExtraction');
@@ -883,7 +884,8 @@ async function extractQueuedDocument(message, context, chunked = false) {
     if (excelDocument) {
       const workbook = parseWorkbook(await require('fs/promises').readFile(localFilePath)).artifact;
       extractedData = extractedData.map((item) => {
-        if (item.type === 'table' || item.value === undefined || item.value === null) return item;
+        if (item.type === 'table') return { ...item, cellLocations: workbookCellLocations(item, workbook) };
+        if (item.value === undefined || item.value === null) return item;
         const expected = String(item.value).trim().toLowerCase();
         const match = workbook.sheets.flatMap((sheet) => sheet.cells.map((cell) => ({ sheet, cell })))
           .find(({ cell }) => String(cell.value).trim().toLowerCase() === expected);

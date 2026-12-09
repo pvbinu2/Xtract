@@ -165,6 +165,19 @@ The optional `elements` array contains normalized Docling provenance coordinates
 
 Bounding-box generation is independent of the selected model input mode. If a PDF has no usable embedded text layer and no Docling coordinates, the processor automatically runs Tesseract TSV to obtain word-level coordinates, including when the model processes the PDF directly.
 
+Extracted table fields retain their existing row values and may also contain `cellLocations`, for example:
+
+```json
+{
+  "value": [{"description": "Widget", "quantity": 2}],
+  "cellLocations": [
+    {"rowIndex": 0, "columnKey": "description", "boundingBoxes": [{"page": 0, "x": 0.1, "y": 0.2, "width": 0.15, "height": 0.02}]}
+  ]
+}
+```
+
+PDF boxes surround matched source text, not the physical cell boundary. `page` is zero-based, and coordinates are normalized to page dimensions from the top left. Spreadsheet locations use `cellReferences` with sheet index/name and start/end cell addresses instead of boxes. Locations are best-effort: ambiguous, missing, context-filled, and unsupported matches are left unlocated; repeated values require reliable row context. Select a table cell in validation or model testing to highlight its location. Editing a cell clears its old location unless source text is selected again. JSON exports and structured downstream payloads include this metadata; the key-value downstream format is unchanged. Reprocess older documents to generate locations.
+
 The mock downstream API includes a **Docling Markdown** tab that can send a test PDF to a Docling target URL, show rendered markdown, and download the markdown output.
 
 ### Reclassification and Reprocessing

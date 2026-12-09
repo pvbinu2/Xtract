@@ -810,6 +810,7 @@ export class DocumentsService {
           type: item.type,
           value: item.value,
           confidence: item.confidence,
+          ...(item.type === 'table' && item.cellLocations ? { cellLocations: item.cellLocations } : {}),
         })),
     };
   }

@@ -58,6 +58,7 @@ test('preserves table context provenance in plain and encrypted extracted data',
   const data = [{
     key: 'transactions', label: 'Transactions', type: 'table', value: [{ client: 'ACME' }],
     contextEvidence: [{ columnKey: 'client', value: 'ACME', evidence: { start: 0, end: 12, quote: 'Client: ACME' }, rowIndexes: [0] }],
+    cellLocations: [{ rowIndex: 0, columnKey: 'client', boundingBoxes: [{ page: 0, x: 0.1, y: 0.2, width: 0.3, height: 0.1 }] }],
   }];
   const configuration = { databaseEncryptionEnabled: true, databaseDataEncryptionKey: require('crypto').randomBytes(32).toString('base64') };
   for (const enabled of [false, true]) {

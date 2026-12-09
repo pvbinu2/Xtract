@@ -62,6 +62,12 @@ export type ExtractedValue = {
     height: number;
   }>;
   cellReferences?: Array<{ sheetIndex: number; sheetName: string; startCell: string; endCell: string }>;
+  cellLocations?: Array<{
+    rowIndex: number;
+    columnKey: string;
+    boundingBoxes?: NonNullable<ExtractedValue['boundingBoxes']>;
+    cellReferences?: NonNullable<ExtractedValue['cellReferences']>;
+  }>;
 };
 
 export type IncomingDocument = {
