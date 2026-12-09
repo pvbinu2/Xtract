@@ -686,6 +686,7 @@ function OperationsApp() {
     chunkedExtractionEnabled: false,
     chunkedExtractionThreshold: 24000,
     chunkedExtractionBatchSize: 2,
+    chunkedExtractionTwoPassEvidence: true,
     chunkedExtractionIndex: 'memory',
     documentIngestionTrigger: 'event-grid',
     ingestionFileTypes: [],
@@ -750,6 +751,7 @@ function OperationsApp() {
         chunkedExtractionEnabled: saved.chunkedExtractionEnabled === true,
         chunkedExtractionThreshold: Math.min(10000000, Math.max(1000, Number(saved.chunkedExtractionThreshold) || 24000)),
         chunkedExtractionBatchSize: Math.min(16, Math.max(1, Number(saved.chunkedExtractionBatchSize) || 2)),
+        chunkedExtractionTwoPassEvidence: saved.chunkedExtractionTwoPassEvidence !== false,
         chunkedExtractionIndex: saved.chunkedExtractionIndex === 'qdrant' ? 'qdrant' : 'memory',
         documentIngestionTrigger: saved.documentIngestionTrigger === 'blob' ? 'blob' : 'event-grid',
         ingestionFileTypes: saved.ingestionFileTypes || [],
@@ -816,6 +818,7 @@ function OperationsApp() {
             chunkedExtractionEnabled: parsed.chunkedExtractionEnabled === true,
             chunkedExtractionThreshold: Math.min(10000000, Math.max(1000, Number(parsed.chunkedExtractionThreshold) || 24000)),
             chunkedExtractionBatchSize: Math.min(16, Math.max(1, Number(parsed.chunkedExtractionBatchSize) || 2)),
+            chunkedExtractionTwoPassEvidence: parsed.chunkedExtractionTwoPassEvidence !== false,
             chunkedExtractionIndex: parsed.chunkedExtractionIndex === 'qdrant' ? 'qdrant' : 'memory',
             documentIngestionTrigger: parsed.documentIngestionTrigger === 'blob' ? 'blob' : 'event-grid',
             ingestionFileTypes: parsed.ingestionFileTypes || [],
@@ -3634,6 +3637,7 @@ const pendingConfigurationFields: Array<{
   { key: 'chunkedExtractionEnabled', label: 'Chunked extraction' },
   { key: 'chunkedExtractionThreshold', label: 'Chunked extraction threshold' },
   { key: 'chunkedExtractionBatchSize', label: 'Chunk extraction batch size' },
+  { key: 'chunkedExtractionTwoPassEvidence', label: 'Two-pass evidence extraction' },
   { key: 'chunkedExtractionIndex', label: 'Chunked extraction index' },
   { key: 'documentIngestionTrigger', label: 'Document ingestion trigger' },
   { key: 'documentTextMode', label: 'Document text mode' },
@@ -4332,6 +4336,17 @@ function ConfigurationScreen({
                         value={config.chunkedExtractionBatchSize}
                         onChange={(event) => onConfigChange({ ...config, chunkedExtractionBatchSize: Number(event.target.value) })} />
                       <small>Maximum parallel chunk extractions per document. Set to 1 for sequential processing.</small>
+                    </label>
+                    <label className="checkbox-row">
+                      <input
+                        type="checkbox"
+                        checked={config.chunkedExtractionTwoPassEvidence}
+                        onChange={(event) => onConfigChange({ ...config, chunkedExtractionTwoPassEvidence: event.target.checked })}
+                      />
+                      <span>
+                        Two-pass evidence extraction
+                        <small>Extract values first, then locate source evidence in a second pass. Faster for large templates and tables.</small>
+                      </span>
                     </label>
                     <label className="document-processing-field">
                       Chunk vector index

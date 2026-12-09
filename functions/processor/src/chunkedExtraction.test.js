@@ -409,3 +409,42 @@ test('rejects invalid batch sizes before creating an index', async () => {
     }), /batch size must be an integer between 1 and 16/);
   }
 });
+
+test('two-pass mode extracts without evidence and then locates scalar and row evidence', async () => {
+  const text = 'Invoice number: A12\n| Item | Qty |\n| --- | --- |\n| Pen | 1 |\n| Ink | 2 |\n';
+  const calls = [];
+  const result = await extractChunkedDocument({
+    text,
+    fields: [field, { key: 'items', label: 'Items', type: 'table' }],
+    createIndex: fakeIndex([0]).create,
+    extractChunk: async (operation) => operation.type === 'table'
+      ? { value: [{ value: { item: 'Pen' } }, { value: { item: 'Ink' } }], metrics }
+      : { values: [{ key: field.key, value: 'A12', confidence: 0.9 }], metrics },
+    extractEvidence: async (chunk, items) => {
+      calls.push(items.map((item) => item.type));
+      return {
+        evidence: items.map((item) => ({
+          id: item.id,
+          quote: item.type === 'scalar' ? 'Invoice number: A12' : `| ${item.value.item} | ${item.value.item === 'Pen' ? 1 : 2} |`,
+        })),
+        metrics,
+      };
+    },
+  });
+  assert.deepEqual(calls, [['scalar'], ['row', 'row']]);
+  const [scalar, table] = result.values;
+  assert.equal(scalar.sourceEvidence[0].quote, 'Invoice number: A12');
+  assert.deepEqual(table.sourceEvidence.map((evidence) => evidence.quote), ['| Pen | 1 |', '| Ink | 2 |']);
+  assert.ok(table.sourceEvidence[0].start < table.sourceEvidence[1].start);
+  assert.equal(result.metrics.totalTokens, 8);
+});
+
+test('two-pass mode fails when the evidence quote is not in the chunk', async () => {
+  await assert.rejects(extractChunkedDocument({
+    text: 'Invoice number: A12',
+    fields: [field],
+    createIndex: fakeIndex([0]).create,
+    extractChunk: async () => ({ values: [{ key: field.key, value: 'A12', confidence: 0.9 }], metrics }),
+    extractEvidence: async (chunk, items) => ({ evidence: [{ id: items[0].id, quote: 'made up' }], metrics }),
+  }), /not found in the document chunk/);
+});

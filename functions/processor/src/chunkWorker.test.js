@@ -20,6 +20,7 @@ test('routes large prepared text through the separate chunk worker', async () =>
     chunkedExtractionThreshold: 1000,
     chunkedExtractionIndex: 'memory',
     chunkedExtractionBatchSize: 1,
+    chunkedExtractionTwoPassEvidence: false,
   }) });
   stub('./pdfBoundingBox', { attachBoundingBoxes: async (_, values) => values });
   let reextractions = 0;

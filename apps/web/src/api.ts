@@ -24,6 +24,7 @@ export type AppConfigPayload = {
   chunkedExtractionEnabled: boolean;
   chunkedExtractionThreshold: number;
   chunkedExtractionBatchSize: number;
+  chunkedExtractionTwoPassEvidence: boolean;
   chunkedExtractionIndex: 'memory' | 'qdrant';
   documentIngestionTrigger: 'event-grid' | 'blob';
   ingestionFileTypes: Array<{

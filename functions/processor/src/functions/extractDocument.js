@@ -445,16 +445,20 @@ async function extractValuesWithOpenAI(document, documentType, useOcr = false, t
   };
 }
 
-async function extractChunkField(document, documentType, field, chunk, aiOptions, textSourceLabel) {
+async function extractChunkField(document, documentType, field, chunk, aiOptions, textSourceLabel, twoPass = false) {
   const schema = JSON.stringify(schemaForFields([field]));
   if (schema.length > 12000) throw new Error(`Schema for ${field.key} exceeds the chunk extraction limit.`);
   const shape = field.type === 'table'
-    ? '{"value":[{"value":{"column_key":"value"},"evidence":"exact source text for this row"}],"confidence":0.9}'
-    : '{"value":"extracted value","evidence":"exact source text supporting the value","confidence":0.9}';
+    ? (twoPass
+      ? '{"value":[{"value":{"column_key":"value"}}],"confidence":0.9}'
+      : '{"value":[{"value":{"column_key":"value"},"evidence":"exact source text for this row"}],"confidence":0.9}')
+    : (twoPass
+      ? '{"value":"extracted value","confidence":0.9}'
+      : '{"value":"extracted value","evidence":"exact source text supporting the value","confidence":0.9}');
   const prompt = [
     `Extract ${field.label} from this part of a ${documentType.name} document.`,
     'Return JSON only. Extract only values found in the target chunk; surrounding context is for interpretation only.',
-    'Evidence must be an exact, contiguous quote from the target chunk, not a paraphrase.',
+    ...(twoPass ? [] : ['Evidence must be an exact, contiguous quote from the target chunk, not a paraphrase.']),
     field.type === 'table'
       ? 'Return every table data row in this chunk in document order, excluding headers and separator lines. Use only the column keys in the schema. Return an empty array if no rows are present.'
       : 'Return an empty string if the value is absent. Do not infer missing values.',
@@ -471,7 +475,7 @@ async function extractChunkField(document, documentType, field, chunk, aiOptions
   ].join('\n');
 
   async function request(issues, previous) {
-    const correction = issues ? `\nVerification issues: ${JSON.stringify(issues)}\nPrevious extraction: ${JSON.stringify(previous)}\nCorrect the result using only the chunk and provide exact evidence.` : '';
+    const correction = issues ? `\nVerification issues: ${JSON.stringify(issues)}\nPrevious extraction: ${JSON.stringify(previous)}\nCorrect the result using only the chunk${twoPass ? '' : ' and provide exact evidence'}.` : '';
     if (prompt.length + correction.length > 24000) throw new Error(`Chunk extraction prompt for ${field.key} exceeds the request budget.`);
     const response = await createJsonResponse(
       [{ type: 'input_text', text: prompt + correction }],
@@ -533,21 +537,23 @@ async function extractChunkField(document, documentType, field, chunk, aiOptions
   };
 }
 
-async function extractChunkScalars(document, documentType, fields, chunk, aiOptions, textSourceLabel) {
+async function extractChunkScalars(document, documentType, fields, chunk, aiOptions, textSourceLabel, twoPass = false) {
   const schema = JSON.stringify(schemaForFields(fields));
   if (schema.length > 12000) throw new Error('Combined scalar schema exceeds the chunk extraction limit.');
   async function request(requestedFields, issues, previous) {
     const correction = issues
-      ? `\nVerification issues: ${JSON.stringify(issues)}\nPrevious extraction: ${JSON.stringify(previous)}\nCorrect the result using only the chunk and provide exact evidence.`
+      ? `\nVerification issues: ${JSON.stringify(issues)}\nPrevious extraction: ${JSON.stringify(previous)}\nCorrect the result using only the chunk${twoPass ? '' : ' and provide exact evidence'}.`
       : '';
     const prompt = [
       `Extract the scalar fields from this part of a ${documentType.name} document.`,
       'Return JSON only. Extract only values found in the target chunk; surrounding context is for interpretation only.',
-      'Return every field in the schema exactly once. Use an empty string and empty evidence when a value is absent. Do not infer missing values.',
-      'Evidence for a non-empty value must be an exact, contiguous quote from the target chunk, not a paraphrase.',
+      'Return every field in the schema exactly once. Use an empty string when a value is absent. Do not infer missing values.',
+      ...(twoPass ? [] : ['Evidence for a non-empty value must be an exact, contiguous quote from the target chunk, not a paraphrase.']),
       ...(chunk.contextBefore ? [`Context before the target chunk:\n${chunk.contextBefore}`] : []),
       ...(chunk.contextAfter ? [`Context after the target chunk:\n${chunk.contextAfter}`] : []),
-      'Return this shape: {"fields":[{"key":"field_key","value":"extracted value","evidence":"exact source quote or empty string","confidence":0.9}]}',
+      twoPass
+        ? 'Return this shape: {"fields":[{"key":"field_key","value":"extracted value","confidence":0.9}]}'
+        : 'Return this shape: {"fields":[{"key":"field_key","value":"extracted value","evidence":"exact source quote or empty string","confidence":0.9}]}',
       `Schema: ${JSON.stringify(schemaForFields(requestedFields))}`,
       `Target chunk:\n${chunk.text}`,
     ].join('\n');
@@ -621,6 +627,27 @@ async function extractChunkScalars(document, documentType, fields, chunk, aiOpti
   return { values: result.values, metrics };
 }
 
+async function extractChunkEvidence(document, chunk, items, aiOptions) {
+  const prompt = [
+    'Find the exact source evidence for values that were already extracted from the target chunk.',
+    'Return JSON only. For each item, return an exact, contiguous quote copied from the target chunk that supports it, not a paraphrase.',
+    'For items of type "row", the quote must cover the table row containing the values, and quotes for rows with the same key must follow document order. For type "scalar", quote the shortest text containing the value and its label.',
+    'Return this shape: {"evidence":[{"id":"item id","quote":"exact source quote"}]}. Return every item id exactly once.',
+    `Items: ${JSON.stringify(items)}`,
+    `Target chunk:\n${chunk.text}`,
+  ].join('\n');
+  if (prompt.length > 48000) throw new Error('Evidence extraction prompt exceeds the request budget.');
+  const response = await createJsonResponse(
+    [{ type: 'input_text', text: prompt }],
+    aiOptions,
+    `Evidence extraction for document ${document._id || document.fileName}`,
+  );
+  if (!response) throw new Error('An AI provider must be configured for chunked extraction.');
+  const parsed = parseJsonObject(response.outputText);
+  if (!Array.isArray(parsed.evidence)) throw new Error('Missing evidence in evidence extraction response.');
+  return { evidence: parsed.evidence, metrics: processingMetricsFromResponse(response.raw, response.model) };
+}
+
 async function extractTableContext(document, documentType, field, columns, chunk, aiOptions, log) {
   const schema = JSON.stringify(schemaForFields([{ ...field, columns }]));
   if (schema.length > 12000) throw new Error(`Schema for ${field.key} exceeds the chunk extraction limit.`);
@@ -665,7 +692,7 @@ async function extractTableContext(document, documentType, field, columns, chunk
   }
 }
 
-async function extractChunkedValues(document, documentType, documentText, textMode, aiOptions, index, batchSize, context) {
+async function extractChunkedValues(document, documentType, documentText, textMode, aiOptions, index, batchSize, context, twoPass = true) {
   if (providerName(aiOptions) !== 'ollama' && !getOpenAI(aiOptions)) {
     throw new Error('An AI provider must be configured for chunked extraction.');
   }
@@ -687,12 +714,13 @@ async function extractChunkedValues(document, documentType, documentText, textMo
     extractChunk: (operation, chunk) => operation.type === 'table'
       ? extractChunkField(
         document, documentType, operation.field, chunk, requestOptions,
-        textMode === 'markdown' ? 'Docling markdown' : 'locally extracted OCR/text',
+        textMode === 'markdown' ? 'Docling markdown' : 'locally extracted OCR/text', twoPass,
       )
       : extractChunkScalars(
         document, documentType, operation.fields, chunk, requestOptions,
-        textMode === 'markdown' ? 'Docling markdown' : 'locally extracted OCR/text',
+        textMode === 'markdown' ? 'Docling markdown' : 'locally extracted OCR/text', twoPass,
       ),
+    ...(twoPass ? { extractEvidence: (chunk, items) => extractChunkEvidence(document, chunk, items, requestOptions) } : {}),
     extractTableContext: (field, columns, chunk) =>
       extractTableContext(document, documentType, field, columns, chunk, requestOptions, (message) => context.warn(message)),
   });
@@ -848,7 +876,7 @@ async function extractQueuedDocument(message, context, chunked = false) {
       return;
     }
     const extraction = chunked
-      ? await extractChunkedValues(localDocument, effectiveDocumentType, preparedText, preparedTextMode, extractionAiOptions, payload.chunkedExtractionIndex, configuration?.chunkedExtractionBatchSize ?? 2, context)
+      ? await extractChunkedValues(localDocument, effectiveDocumentType, preparedText, preparedTextMode, extractionAiOptions, payload.chunkedExtractionIndex, configuration?.chunkedExtractionBatchSize ?? 2, context, configuration?.chunkedExtractionTwoPassEvidence !== false)
       : await extractValuesWithOpenAI(
         localDocument,
         effectiveDocumentType,

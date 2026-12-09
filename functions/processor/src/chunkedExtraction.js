@@ -69,7 +69,64 @@ function validateTableContextCandidates(field, columns, chunk, candidates, onInv
   });
 }
 
-async function extractChunkedDocument({ text, fields, indexOptions, extractChunk, extractTableContext, batchSize = 2, createIndex = createChunkIndex, log = () => {} }) {
+// Second pass: ask for exact source quotes for already-extracted values, one chunk at a time.
+async function attachEvidence({ scalars, tables, extractEvidence, evidenceSliceSize, batchSize, metrics, log }) {
+  const tasks = new Map();
+  const taskFor = (chunk) => {
+    if (!tasks.has(chunk.index)) tasks.set(chunk.index, { chunk, scalars: [], rows: new Map() });
+    return tasks.get(chunk.index);
+  };
+  for (const item of scalars) taskFor(item.candidate.chunk).scalars.push(item);
+  for (const group of tables) {
+    group.candidates.forEach((candidate, rowIndex) => {
+      const task = taskFor(candidate.chunk);
+      if (!task.rows.has(group.field.key)) task.rows.set(group.field.key, []);
+      task.rows.get(group.field.key).push({ candidate, rowIndex });
+    });
+  }
+  const list = [...tasks.values()].sort((a, b) => a.chunk.index - b.chunk.index);
+  log(`Extracting evidence (chunks=${list.length}).`);
+  const runTask = async (task) => {
+    const { chunk } = task;
+    const request = async (items) => {
+      const result = await extractEvidence(chunk, items);
+      addMetrics(metrics, result.metrics);
+      const quotes = new Map();
+      for (const entry of Array.isArray(result.evidence) ? result.evidence : []) {
+        if (entry && typeof entry.id === 'string') quotes.set(entry.id, entry.quote);
+      }
+      return quotes;
+    };
+    if (task.scalars.length) {
+      const quotes = await request(task.scalars.map(({ field, candidate }, i) => ({
+        id: `s${i}`, type: 'scalar', key: field.key, value: candidate.value,
+      })));
+      task.scalars.forEach(({ candidate }, i) => { candidate.evidence = evidenceFor(chunk, quotes.get(`s${i}`)); });
+    }
+    for (const [key, rows] of task.rows) {
+      let from = 0;
+      for (let offset = 0; offset < rows.length; offset += evidenceSliceSize) {
+        const slice = rows.slice(offset, offset + evidenceSliceSize);
+        const quotes = await request(slice.map(({ candidate }, i) => ({
+          id: `r${i}`, type: 'row', key, value: candidate.value,
+        })));
+        slice.forEach(({ candidate }, i) => {
+          candidate.evidence = evidenceFor(chunk, quotes.get(`r${i}`), from);
+          from = candidate.evidence.end - chunk.start;
+        });
+      }
+    }
+  };
+  for (let offset = 0; offset < list.length; offset += batchSize) {
+    const results = await Promise.allSettled(list.slice(offset, offset + batchSize).map(runTask));
+    const failure = results.find((result) => result.status === 'rejected');
+    if (failure) throw failure.reason;
+  }
+  for (const group of tables) group.value.sourceEvidence = group.candidates.map((candidate) => candidate.evidence);
+  log('Extracted evidence.');
+}
+
+async function extractChunkedDocument({ text, fields, indexOptions, extractChunk, extractTableContext, extractEvidence, evidenceSliceSize = 40, batchSize = 2, createIndex = createChunkIndex, log = () => {} }) {
   if (!Number.isInteger(batchSize) || batchSize < 1 || batchSize > 16) {
     throw new RangeError('Chunk extraction batch size must be an integer between 1 and 16.');
   }
@@ -137,7 +194,8 @@ async function extractChunkedDocument({ text, fields, indexOptions, extractChunk
           if (targetKeys.has(extracted.key)) {
             scalarCandidates.get(extracted.key).push({
               value: extracted.value,
-              evidence: evidenceFor(chunk, extracted.evidence),
+              chunk,
+              evidence: extractEvidence ? undefined : evidenceFor(chunk, extracted.evidence),
               confidence: extracted.confidence,
             });
           }
@@ -203,13 +261,18 @@ async function extractChunkedDocument({ text, fields, indexOptions, extractChunk
             if (!row || typeof row.value !== 'object' || Array.isArray(row.value) || row.value === null) {
               throw new Error(`Invalid table row for ${field.key}.`);
             }
-            const evidence = evidenceFor(batch[index], row.evidence, nextEvidenceOffset);
-            nextEvidenceOffset = evidence.end - batch[index].start;
-            tableCandidates.get(field.key).push({ value: row.value, evidence });
+            let evidence;
+            if (!extractEvidence) {
+              evidence = evidenceFor(batch[index], row.evidence, nextEvidenceOffset);
+              nextEvidenceOffset = evidence.end - batch[index].start;
+            }
+            tableCandidates.get(field.key).push({ value: row.value, evidence, chunk: batch[index] });
           }
         });
       }
-      const candidates = tableCandidates.get(field.key).sort((a, b) => a.evidence.start - b.evidence.start);
+      const candidates = extractEvidence
+        ? tableCandidates.get(field.key)
+        : tableCandidates.get(field.key).sort((a, b) => a.evidence.start - b.evidence.start);
       const rows = candidates.map((candidate) => candidate.value);
       const columns = (field.columns || []).filter((column) => rows.some((row) => !hasValue(row[column.key])));
       const contextEvidence = [];
@@ -250,20 +313,32 @@ async function extractChunkedDocument({ text, fields, indexOptions, extractChunk
       values.push({
         ...base,
         value: rows,
-        sourceEvidence: candidates.map((candidate) => candidate.evidence),
+        ...(extractEvidence ? {} : { sourceEvidence: candidates.map((candidate) => candidate.evidence) }),
         ...(contextEvidence.length ? { contextEvidence } : {}),
       });
     }
 
-    const scalarValues = scalarFields.map((field) => {
-      const base = { key: field.key, label: field.label, type: field.type };
+    const scalarUnique = new Map(scalarFields.map((field) => {
       const unique = new Map();
       for (const candidate of scalarCandidates.get(field.key)) {
         const key = JSON.stringify(candidate.value);
         if (!unique.has(key)) unique.set(key, candidate);
       }
+      return [field.key, unique];
+    }));
+    if (extractEvidence) {
+      const rowGroups = tableFields.map((field, i) => ({ field, candidates: tableCandidates.get(field.key), value: values[i] }));
+      await attachEvidence({
+        scalars: scalarFields.flatMap((field) => [...scalarUnique.get(field.key).values()].map((candidate) => ({ field, candidate }))),
+        tables: rowGroups,
+        extractEvidence, evidenceSliceSize, batchSize, metrics, log,
+      });
+    }
+    const scalarValues = scalarFields.map((field) => {
+      const base = { key: field.key, label: field.label, type: field.type };
+      const unique = scalarUnique.get(field.key);
       if (unique.size > 1) {
-        return { ...base, value: '', confidence: 0, needsReview: true, reviewCandidates: [...unique.values()] };
+        return { ...base, value: '', confidence: 0, needsReview: true, reviewCandidates: [...unique.values()].map(({ chunk, ...rest }) => rest) };
       }
       if (unique.size === 1) {
         const candidate = unique.values().next().value;

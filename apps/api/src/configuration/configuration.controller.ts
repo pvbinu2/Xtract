@@ -38,6 +38,7 @@ export class ConfigurationController {
       chunkedExtractionEnabled?: boolean;
       chunkedExtractionThreshold?: number;
       chunkedExtractionBatchSize?: number;
+      chunkedExtractionTwoPassEvidence?: boolean;
       chunkedExtractionIndex?: 'memory' | 'qdrant';
       documentIngestionTrigger?: 'event-grid' | 'blob';
       ingestionFileTypes?: IngestionFileType[];
