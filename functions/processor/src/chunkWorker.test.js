@@ -9,6 +9,7 @@ function stub(moduleName, exports) {
 
 test('routes large prepared text through the separate chunk worker', async () => {
   const registrations = new Map();
+  let twoPassEvidence = false;
   stub('@azure/functions', {
     app: { serviceBusQueue: (name, registration) => registrations.set(name, registration) },
     output: { serviceBusQueue: (options) => options },
@@ -20,7 +21,7 @@ test('routes large prepared text through the separate chunk worker', async () =>
     chunkedExtractionThreshold: 1000,
     chunkedExtractionIndex: 'memory',
     chunkedExtractionBatchSize: 1,
-    chunkedExtractionTwoPassEvidence: false,
+    chunkedExtractionTwoPassEvidence: twoPassEvidence,
   }) });
   stub('./pdfBoundingBox', { attachBoundingBoxes: async (_, values) => values });
   let reextractions = 0;
@@ -202,7 +203,7 @@ test('routes large prepared text through the separate chunk worker', async () =>
       key: 'transactions', label: 'Transactions', type: 'table', selected: true,
       columns: [{ key: 'client', label: 'Client', type: 'string' }, { key: 'trade', label: 'Trade', type: 'string' }],
     }];
-    const firstLine = 'Client: ACME   Trade date: 2026\n';
+    const firstLine = 'Client: ACME   Trade date: 2026\nNote: documented\n';
     text = `${firstLine}${'x'.repeat(4000 - firstLine.length - 1)}\nTrade: BUY`;
     let contextAttempts = 0;
     let totalCalls = 0;
@@ -216,13 +217,19 @@ test('routes large prepared text through the separate chunk worker', async () =>
       if (prompt.includes('Find document-wide facts')) {
         if (target.includes('Client: ACME')) {
           contextAttempts += 1;
-          value = { candidates: [{ key: 'client', value: 'ACME', evidence: contextAttempts === 1 || rejectContext ? 'ACME' : 'Client: ACME' }] };
+          value = { candidates: [{
+            key: 'client', value: 'ACME',
+            evidence: rejectContext ? 'Client: ACME   Trade date: 2026\nNote: documented'
+              : contextAttempts === 1 ? 'ACME' : 'Client: ACME',
+          }] };
           if (contextAttempts > 1 && !rejectContext) assert.match(prompt, /previous response was invalid/);
         } else {
           value = { candidates: [] };
         }
       } else if (prompt.includes('Verify extracted values from')) {
         value = { needsCorrection: false, issues: [] };
+      } else if (prompt.includes('Find the exact source evidence')) {
+        value = { evidence: [{ id: 'r0', quote: 'Trade: BUY' }] };
       } else {
         value = {
           value: target.includes('Trade: BUY') ? [{ value: { client: '', trade: 'BUY' }, evidence: 'Trade: BUY' }] : [],
@@ -247,6 +254,7 @@ test('routes large prepared text through the separate chunk worker', async () =>
     document.chunkExtractionAttemptId = undefined;
     contextAttempts = 0;
     rejectContext = true;
+    twoPassEvidence = true;
     outputs.clear();
     await registrations.get('extractDocument').handler({ documentId: String(document._id) }, context);
     await registrations.get('chunkExtractDocument').handler(JSON.parse([...outputs.values()][0]), context);
@@ -254,6 +262,8 @@ test('routes large prepared text through the separate chunk worker', async () =>
     assert.equal(contextAttempts, 2);
     assert.equal(document.extractedData[0].value[0].client, '');
     assert.equal(document.extractedData[0].contextEvidence, undefined);
+    assert.equal(document.extractedData[0].sourceEvidence[0].quote, 'Trade: BUY');
+    assert.ok(warnings.some((message) => message.includes('evidence must be contained in one line')));
     assert.ok(warnings.some((message) => message.includes('still invalid after retry') && !message.includes('ACME')));
 
     global.fetch = async () => ({ ok: true, json: async () => ({
