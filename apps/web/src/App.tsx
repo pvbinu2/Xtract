@@ -74,7 +74,6 @@ import { api, authToken, SESSION_EXPIRED_EVENT, AppConfigPayload, clearAuthToken
 import { createDocumentRealtimeConnection } from './document-realtime';
 import { selectReviewCandidate } from './conflict-resolution';
 import { spreadsheetAxis } from './spreadsheet-layout';
-import { spreadsheetAxis } from './spreadsheet-layout';
 import { AuthUser, BusinessReviewSummary, DemoRequest, DisplayCurrency, DocumentType, ExtractedValue, ExtractionField, FieldType, IncomingDocument, PagedResult, ReasoningEffort, SubscriptionSummary, TableColumn, UserRole } from './types';
 import { isUnlocatedTableCell, removeTableCellLocation, removeTableRowLocations } from './table-cell-locations';
 
