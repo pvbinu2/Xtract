@@ -13,7 +13,6 @@ const { workbookCellLocations } = require('../tableCellLocations');
 const { extractDocumentContent, extractDocumentSpatialItems, extractDocumentText } = require('../documentText');
 const { withOpenAIRetry } = require('../openaiRetry');
 const { extractChunkedDocument, validateTableContextCandidates, TableContextValidationError } = require('../chunkedExtraction');
-const { extractChunkedDocument, validateTableContextCandidates, TableContextValidationError } = require('../chunkedExtraction');
 const { shouldRouteToChunkExtraction } = require('../chunkRouting');
 const {
   ObjectId,

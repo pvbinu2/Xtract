@@ -313,11 +313,7 @@ async function extractChunkedDocument({ text, fields, indexOptions, extractChunk
         chunks[chunk.index - 1], chunk, chunks[chunk.index + 1],
       ]).filter(Boolean))].sort((a, b) => a.index - b.index);
       log(`Processing scalar fields (fieldCount=${scalarFields.length}, selectedChunks=${selected.length}).`);
-      log(`Processing scalar fields (fieldCount=${scalarFields.length}, selectedChunks=${selected.length}).`);
       const visited = new Set();
-      const allScalarKeys = new Set(scalarFields.map((field) => field.key));
-      const fieldsByKey = new Map(scalarFields.map((field) => [field.key, field]));
-      const processResult = (chunk, result, targetKeys = allScalarKeys) => {
       const allScalarKeys = new Set(scalarFields.map((field) => field.key));
       const fieldsByKey = new Map(scalarFields.map((field) => [field.key, field]));
       const processResult = (chunk, result, targetKeys = allScalarKeys) => {
@@ -343,19 +339,15 @@ async function extractChunkedDocument({ text, fields, indexOptions, extractChunk
         if (seen.size !== scalarFields.length) throw new Error('Scalar chunk result omitted one or more requested fields.');
       };
       const processChunks = async (items, targetKeys = allScalarKeys) => {
-      const processChunks = async (items, targetKeys = allScalarKeys) => {
         for (let offset = 0; offset < items.length; offset += batchSize) {
           const batch = items.slice(offset, offset + batchSize);
           const results = await Promise.allSettled(batch.map((chunk) => {
             visited.add(chunk.index);
             log(`Processing scalar fields, chunk ${chunk.index + 1}/${chunks.length}.`);
             return Promise.resolve().then(() => extractChunk({ type: 'scalar', fields: scalarFields }, chunk));
-            log(`Processing scalar fields, chunk ${chunk.index + 1}/${chunks.length}.`);
-            return Promise.resolve().then(() => extractChunk({ type: 'scalar', fields: scalarFields }, chunk));
           }));
           const failure = results.find((result) => result.status === 'rejected');
           if (failure) throw failure.reason;
-          results.forEach((result, index) => processResult(batch[index], result.value, targetKeys));
           results.forEach((result, index) => processResult(batch[index], result.value, targetKeys));
         }
       };
@@ -518,5 +510,4 @@ async function extractChunkedDocument({ text, fields, indexOptions, extractChunk
   }
 }
 
-module.exports = { extractChunkedDocument, validateTableContextCandidates, TableContextValidationError };
 module.exports = { extractChunkedDocument, validateTableContextCandidates, TableContextValidationError };
