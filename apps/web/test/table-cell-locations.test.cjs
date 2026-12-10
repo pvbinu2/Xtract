@@ -13,7 +13,7 @@ const loaded = new Module(filename, module);
 loaded.filename = filename;
 loaded.paths = module.paths;
 loaded._compile(compiled, filename);
-const { removeTableCellLocation, removeTableRowLocations } = loaded.exports;
+const { isUnlocatedTableCell, removeTableCellLocation, removeTableRowLocations } = loaded.exports;
 
 test('invalidates edited cells and shifts later locations when a row is deleted', () => {
   const locations = [
@@ -29,4 +29,20 @@ test('invalidates edited cells and shifts later locations when a row is deleted'
     { ...locations[3], rowIndex: 1 },
   ]);
   assert.equal(locations[2].rowIndex, 2);
+});
+
+test('marks only non-empty table cells without their own box or spreadsheet reference', () => {
+  const locations = [
+    { rowIndex: 0, columnKey: 'name', boundingBoxes: [{ page: 0 }] },
+    { rowIndex: 0, columnKey: 'qty', cellReferences: [{ startCell: 'B1' }] },
+    { rowIndex: 1, columnKey: 'qty', boundingBoxes: [], cellReferences: [] },
+  ];
+  assert.equal(isUnlocatedTableCell('Pen', locations, 0, 'name'), false);
+  assert.equal(isUnlocatedTableCell(0, locations, 0, 'qty'), false);
+  assert.equal(isUnlocatedTableCell(false, locations, 1, 'qty'), true);
+  assert.equal(isUnlocatedTableCell('Ink', undefined, 1, 'name'), true);
+  assert.equal(isUnlocatedTableCell(' ', locations, 1, 'name'), false);
+  assert.equal(isUnlocatedTableCell(null, locations, 1, 'name'), false);
+  assert.equal(isUnlocatedTableCell('Pen', removeTableCellLocation(locations, 0, 'name'), 0, 'name'), true);
+  assert.equal(isUnlocatedTableCell(0, removeTableRowLocations(locations, 0), 0, 'qty'), true);
 });

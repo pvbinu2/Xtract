@@ -643,9 +643,43 @@ async function extractChunkEvidence(document, chunk, items, aiOptions) {
     `Evidence extraction for document ${document._id || document.fileName}`,
   );
   if (!response) throw new Error('An AI provider must be configured for chunked extraction.');
-  const parsed = parseJsonObject(response.outputText);
-  if (!Array.isArray(parsed.evidence)) throw new Error('Missing evidence in evidence extraction response.');
-  return { evidence: parsed.evidence, metrics: processingMetricsFromResponse(response.raw, response.model) };
+  const metrics = processingMetricsFromResponse(response.raw, response.model);
+  try {
+    const parsed = parseJsonObject(response.outputText);
+    if (!Array.isArray(parsed.evidence)) throw new Error('Missing evidence in evidence extraction response.');
+    return { evidence: parsed.evidence, metrics };
+  } catch (error) {
+    error.processingMetrics = metrics;
+    throw error;
+  }
+}
+
+async function auditChunkTable(document, documentType, field, chunk, aiOptions) {
+  const prompt = [
+    `Independently inspect this chunk for source rows of ${field.label} in a ${documentType.name} document.`,
+    'Return JSON only. Identify every relevant data row in this chunk, including duplicate rows, in document order. Exclude headers and separators. Do not use surrounding context as source rows.',
+    'For each row, copy its exact contiguous source text as quote. For every configured column return its key and the exact cell text as quote; use an empty quote only for a clearly blank cell. For Markdown rows include columnIndex as the zero-based source column position. Omit a column if it cannot be identified.',
+    'Set uncertain to true if the table boundaries, row identification, column mapping, blank cells, or transcription are ambiguous. Do not guess or include unrelated tables.',
+    'Return {"uncertain":false,"rows":[{"quote":"exact row text","cells":[{"key":"column_key","quote":"exact cell text","columnIndex":0}]}]}. Return an empty rows array if no relevant rows exist.',
+    ...(chunk.tableHeader ? [`Previous table header for context only:\n${chunk.tableHeader}`] : []),
+    `Schema: ${JSON.stringify(schemaForFields([field]))}`,
+    `Target chunk:\n${chunk.text}`,
+  ].join('\n');
+  if (prompt.length > 24000) throw new Error('Table audit prompt exceeds the request budget.');
+  const response = await createJsonResponse(
+    [{ type: 'input_text', text: prompt }],
+    aiOptions,
+    `Table audit for document ${document._id || document.fileName}`,
+  );
+  if (!response) throw new Error('An AI provider must be configured for table audit.');
+  const metrics = processingMetricsFromResponse(response.raw, response.model);
+  try {
+    const parsed = parseJsonObject(response.outputText);
+    return { rows: parsed.rows, uncertain: parsed.uncertain, metrics };
+  } catch (error) {
+    error.processingMetrics = metrics;
+    throw error;
+  }
 }
 
 async function extractTableContext(document, documentType, field, columns, chunk, aiOptions, log) {
@@ -720,7 +754,10 @@ async function extractChunkedValues(document, documentType, documentText, textMo
         document, documentType, operation.fields, chunk, requestOptions,
         textMode === 'markdown' ? 'Docling markdown' : 'locally extracted OCR/text', twoPass,
       ),
-    ...(twoPass ? { extractEvidence: (chunk, items) => extractChunkEvidence(document, chunk, items, requestOptions) } : {}),
+    ...(twoPass ? {
+      extractEvidence: (chunk, items) => extractChunkEvidence(document, chunk, items, requestOptions),
+      auditTable: (field, chunk) => auditChunkTable(document, documentType, field, chunk, requestOptions),
+    } : {}),
     extractTableContext: (field, columns, chunk) =>
       extractTableContext(document, documentType, field, columns, chunk, requestOptions, (message) => context.warn(message)),
   });

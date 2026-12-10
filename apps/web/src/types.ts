@@ -42,7 +42,17 @@ export type ExtractedValue = {
   value: unknown;
   confidence?: number;
   needsReview?: boolean;
-  sourceEvidence?: Array<{ start: number; end: number; quote: string }>;
+  sourceEvidence?: Array<{ start: number; end: number; quote: string } | null>;
+  tableAudit?: {
+    scope: 'selected_chunks';
+    selectedChunks: number;
+    totalChunks: number;
+    auditedChunks: number;
+    identifiedRows: number;
+    extractedRows: number;
+    configuredColumns: number;
+    issues: Array<{ code: string; rowIndex?: number; columnKey?: string; chunkIndex?: number }>;
+  };
   contextEvidence?: Array<{
     columnKey: string;
     value: string | number | boolean;

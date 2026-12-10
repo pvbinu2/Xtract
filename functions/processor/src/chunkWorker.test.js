@@ -208,6 +208,7 @@ test('routes large prepared text through the separate chunk worker', async () =>
     let contextAttempts = 0;
     let totalCalls = 0;
     let rejectContext = false;
+    let rejectEvidence = false;
     embeddingCalls = 0;
     global.fetch = async (_, options) => {
       totalCalls += 1;
@@ -229,7 +230,11 @@ test('routes large prepared text through the separate chunk worker', async () =>
       } else if (prompt.includes('Verify extracted values from')) {
         value = { needsCorrection: false, issues: [] };
       } else if (prompt.includes('Find the exact source evidence')) {
-        value = { evidence: [{ id: 'r0', quote: 'Trade: BUY' }] };
+        value = { evidence: [{ id: 'r0', quote: rejectEvidence ? 'not present' : 'Trade: BUY' }] };
+      } else if (prompt.includes('Independently inspect this chunk')) {
+        value = target.includes('Trade: BUY')
+          ? { uncertain: false, rows: [{ quote: 'Trade: BUY', cells: [{ key: 'trade', quote: 'BUY' }] }] }
+          : { uncertain: false, rows: [] };
       } else {
         value = {
           value: target.includes('Trade: BUY') ? [{ value: { client: '', trade: 'BUY' }, evidence: 'Trade: BUY' }] : [],
@@ -263,8 +268,22 @@ test('routes large prepared text through the separate chunk worker', async () =>
     assert.equal(document.extractedData[0].value[0].client, '');
     assert.equal(document.extractedData[0].contextEvidence, undefined);
     assert.equal(document.extractedData[0].sourceEvidence[0].quote, 'Trade: BUY');
+    assert.deepEqual(document.extractedData[0].tableAudit.issues, [
+      { code: 'column_unverified', rowIndex: 0, columnKey: 'client' },
+    ]);
     assert.ok(warnings.some((message) => message.includes('evidence must be contained in one line')));
     assert.ok(warnings.some((message) => message.includes('still invalid after retry') && !message.includes('ACME')));
+
+    document.status = 'classification_completed';
+    document.chunkExtractionAttemptId = undefined;
+    rejectEvidence = true;
+    outputs.clear();
+    await registrations.get('extractDocument').handler({ documentId: String(document._id) }, context);
+    await registrations.get('chunkExtractDocument').handler(JSON.parse([...outputs.values()][0]), context);
+    assert.equal(document.status, 'extraction_completed');
+    assert.equal(document.extractedData[0].value[0].trade, 'BUY');
+    assert.deepEqual(document.extractedData[0].sourceEvidence, [null]);
+    assert.ok(document.extractedData[0].tableAudit.issues.some((issue) => issue.code === 'evidence_unavailable'));
 
     global.fetch = async () => ({ ok: true, json: async () => ({
       model: 'test', message: { content: 'sensitive invalid response' },

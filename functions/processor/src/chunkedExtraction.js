@@ -81,20 +81,24 @@ async function attachEvidence({ scalars, tables, extractEvidence, evidenceSliceS
     group.candidates.forEach((candidate, rowIndex) => {
       const task = taskFor(candidate.chunk);
       if (!task.rows.has(group.field.key)) task.rows.set(group.field.key, []);
-      task.rows.get(group.field.key).push({ candidate, rowIndex });
+      task.rows.get(group.field.key).push({ candidate, rowIndex, group });
     });
   }
   const list = [...tasks.values()].sort((a, b) => a.chunk.index - b.chunk.index);
   log(`Extracting evidence (chunks=${list.length}).`);
   const runTask = async (task) => {
     const { chunk } = task;
-    const request = async (items) => {
+    const request = async (items, strict = false) => {
       const result = await extractEvidence(chunk, items);
       addMetrics(metrics, result.metrics);
       const quotes = new Map();
       for (const entry of Array.isArray(result.evidence) ? result.evidence : []) {
+        if (strict && (!entry || typeof entry.id !== 'string' || quotes.has(entry.id) || !items.some((item) => item.id === entry.id))) {
+          throw new Error('Invalid table evidence identifiers.');
+        }
         if (entry && typeof entry.id === 'string') quotes.set(entry.id, entry.quote);
       }
+      if (strict && quotes.size !== items.length) throw new Error('Missing table evidence identifiers.');
       return quotes;
     };
     if (task.scalars.length) {
@@ -105,14 +109,32 @@ async function attachEvidence({ scalars, tables, extractEvidence, evidenceSliceS
     }
     for (const [key, rows] of task.rows) {
       let from = 0;
+      let orderingUnknown = false;
       for (let offset = 0; offset < rows.length; offset += evidenceSliceSize) {
         const slice = rows.slice(offset, offset + evidenceSliceSize);
-        const quotes = await request(slice.map(({ candidate }, i) => ({
-          id: `r${i}`, type: 'row', key, value: candidate.value,
-        })));
-        slice.forEach(({ candidate }, i) => {
-          candidate.evidence = evidenceFor(chunk, quotes.get(`r${i}`), from);
-          from = candidate.evidence.end - chunk.start;
+        let quotes;
+        try {
+          if (orderingUnknown) throw new Error('Previous table evidence was invalid.');
+          quotes = await request(slice.map(({ candidate }, i) => ({
+            id: `r${i}`, type: 'row', key, value: candidate.value,
+          })), true);
+        } catch (error) {
+          if (error.processingMetrics) addMetrics(metrics, error.processingMetrics);
+          orderingUnknown = true;
+          log(`Table evidence request failed for ${key}, chunk ${chunk.index + 1}; values retained.`);
+          slice.forEach(({ group, rowIndex }) => group.value.tableAudit.issues.push({ code: 'evidence_unavailable', rowIndex }));
+          continue;
+        }
+        slice.forEach(({ candidate, group, rowIndex }, i) => {
+          try {
+            if (orderingUnknown) throw new Error('Previous table evidence was invalid.');
+            candidate.evidence = evidenceFor(chunk, quotes.get(`r${i}`), from);
+            from = candidate.evidence.end - chunk.start;
+          } catch (error) {
+            orderingUnknown = true;
+            group.value.tableAudit.issues.push({ code: 'evidence_unavailable', rowIndex });
+            log(`Invalid table evidence for ${key}, chunk ${chunk.index + 1}, row ${rowIndex + 1}; value retained.`);
+          }
         });
       }
     }
@@ -122,11 +144,124 @@ async function attachEvidence({ scalars, tables, extractEvidence, evidenceSliceS
     const failure = results.find((result) => result.status === 'rejected');
     if (failure) throw failure.reason;
   }
-  for (const group of tables) group.value.sourceEvidence = group.candidates.map((candidate) => candidate.evidence);
+  for (const group of tables) group.value.sourceEvidence = group.candidates.map((candidate) => candidate.evidence || null);
   log('Extracted evidence.');
 }
 
-async function extractChunkedDocument({ text, fields, indexOptions, extractChunk, extractTableContext, extractEvidence, evidenceSliceSize = 40, batchSize = 2, createIndex = createChunkIndex, log = () => {} }) {
+async function auditTableGroup(group, auditTable, metrics, log) {
+  const issues = group.value.tableAudit.issues;
+  const columns = group.field.columns || [];
+  if (!columns.length) issues.push({ code: 'audit_indeterminate' });
+  for (const chunk of group.selected) {
+    let result;
+    try {
+      result = await auditTable(group.field, chunk);
+      addMetrics(metrics, result.metrics);
+    } catch (error) {
+      if (error.processingMetrics) addMetrics(metrics, error.processingMetrics);
+      log(`Table audit request failed for ${group.field.key}, chunk ${chunk.index + 1}; values retained.`);
+      issues.push({ code: 'audit_unavailable', chunkIndex: chunk.index });
+      continue;
+    }
+    if (!Array.isArray(result.rows) || typeof result.uncertain !== 'boolean') {
+      issues.push({ code: 'audit_indeterminate', chunkIndex: chunk.index });
+      continue;
+    }
+    group.value.tableAudit.auditedChunks += 1;
+    if (result.uncertain) issues.push({ code: 'audit_indeterminate', chunkIndex: chunk.index });
+    const extracted = group.candidates.map((candidate, rowIndex) => ({ candidate, rowIndex }))
+      .filter(({ candidate }) => candidate.chunk.index === chunk.index);
+    const matched = new Set();
+    const sourceRanges = [];
+    let from = 0;
+    for (const source of result.rows) {
+      if (!source || typeof source.quote !== 'string' || !source.quote.trim() || !Array.isArray(source.cells)) {
+        issues.push({ code: 'audit_indeterminate', chunkIndex: chunk.index });
+        continue;
+      }
+      const start = chunk.text.indexOf(source.quote, from);
+      if (start < 0) {
+        issues.push({ code: 'audit_indeterminate', chunkIndex: chunk.index });
+        continue;
+      }
+      from = start + source.quote.length;
+      group.value.tableAudit.identifiedRows += 1;
+      sourceRanges.push({ start, end: from });
+      const end = chunk.start + from;
+      const absoluteStart = chunk.start + start;
+      const matches = extracted.filter(({ candidate, rowIndex }) => !matched.has(rowIndex) && candidate.evidence &&
+        ((candidate.evidence.start >= absoluteStart && candidate.evidence.end <= end) ||
+          (absoluteStart >= candidate.evidence.start && end <= candidate.evidence.end)));
+      if (matches.length !== 1) {
+        issues.push({ code: matches.length || extracted.some(({ candidate }) => !candidate.evidence)
+          ? 'audit_indeterminate' : 'possible_missing_row', chunkIndex: chunk.index });
+        continue;
+      }
+      const { candidate, rowIndex } = matches[0];
+      matched.add(rowIndex);
+      const cells = new Map();
+      const row = source.quote.trim();
+      const parts = /^\|[^\r\n]*\|$/.test(row) && !row.includes('\\|') ? row.slice(1, -1).split('|') : [];
+      const usedIndexes = new Set();
+      let invalid = false;
+      for (const cell of source.cells) {
+        if (!cell || !columns.some((column) => column.key === cell.key) || cells.has(cell.key) ||
+          typeof cell.quote !== 'string' || (cell.quote && !source.quote.includes(cell.quote)) ||
+          (parts.length && (!Number.isInteger(cell.columnIndex) || cell.columnIndex < 0 ||
+            cell.columnIndex >= parts.length || usedIndexes.has(cell.columnIndex) ||
+            parts[cell.columnIndex].trim() !== cell.quote.trim()))) {
+          invalid = true;
+          continue;
+        }
+        if (parts.length) usedIndexes.add(cell.columnIndex);
+        cells.set(cell.key, cell);
+      }
+      if (invalid) issues.push({ code: 'audit_indeterminate', chunkIndex: chunk.index, rowIndex });
+      for (const column of columns) {
+        const context = (group.value.contextEvidence || []).some((item) =>
+          item.columnKey === column.key && item.rowIndexes.includes(rowIndex));
+        if (context) continue;
+        if (!cells.has(column.key)) {
+          issues.push({ code: 'column_unverified', rowIndex, columnKey: column.key });
+          continue;
+        }
+        const actual = candidate.value[column.key];
+        const cell = cells.get(column.key);
+        const sourceValue = cell.quote.trim();
+        if (!sourceValue) {
+          if (!Number.isInteger(cell.columnIndex) || cell.columnIndex < 0 ||
+            cell.columnIndex >= parts.length || parts[cell.columnIndex].trim() !== '') {
+            issues.push({ code: 'column_unverified', rowIndex, columnKey: column.key });
+            continue;
+          }
+        }
+        if ((!hasValue(actual) && sourceValue) ||
+          (hasValue(actual) && (!sourceValue || String(actual).trim().normalize('NFKC').toLowerCase() !== sourceValue.normalize('NFKC').toLowerCase()))) {
+          issues.push({ code: 'cell_mismatch', rowIndex, columnKey: column.key });
+        }
+        if (hasValue(actual) && sourceValue && !candidate.evidence.quote.includes(cell.quote)) {
+          issues.push({ code: 'evidence_unavailable', rowIndex, columnKey: column.key });
+        }
+      }
+    }
+    const lines = [...chunk.text.matchAll(/^.*(?:\n|$)/gm)].filter((match) => match[0]);
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i][0].trim();
+      if (!/^\|.*\|$/.test(line) || /^\|[\s:|-]+\|$/.test(line) ||
+        (i + 1 < lines.length && /^\|[\s:|-]+\|$/.test(lines[i + 1][0].trim()))) continue;
+      const lineStart = lines[i].index + lines[i][0].indexOf(line);
+      if (!sourceRanges.some((range) => range.start <= lineStart && range.end >= lineStart + line.length)) {
+        issues.push({ code: 'audit_indeterminate', chunkIndex: chunk.index });
+        break;
+      }
+    }
+    for (const { rowIndex } of extracted) {
+      if (!matched.has(rowIndex)) issues.push({ code: 'row_unverified', rowIndex, chunkIndex: chunk.index });
+    }
+  }
+}
+
+async function extractChunkedDocument({ text, fields, indexOptions, extractChunk, extractTableContext, extractEvidence, auditTable, evidenceSliceSize = 40, batchSize = 2, createIndex = createChunkIndex, log = () => {} }) {
   if (!Number.isInteger(batchSize) || batchSize < 1 || batchSize > 16) {
     throw new RangeError('Chunk extraction batch size must be an integer between 1 and 16.');
   }
@@ -167,6 +302,7 @@ async function extractChunkedDocument({ text, fields, indexOptions, extractChunk
     const tableFields = fields.filter((field) => field.type === 'table');
     const scalarCandidates = new Map(scalarFields.map((field) => [field.key, []]));
     const tableCandidates = new Map(tableFields.map((field) => [field.key, []]));
+    const tableSelected = new Map();
 
     if (scalarFields.length) {
       const query = scalarFields.map((field) => [
@@ -243,6 +379,7 @@ async function extractChunkedDocument({ text, fields, indexOptions, extractChunk
       const selected = [...new Set(retrieved.flatMap((chunk) => [
         chunks[chunk.index - 1], chunk, chunks[chunk.index + 1],
       ]).filter(Boolean))].sort((a, b) => a.index - b.index);
+      tableSelected.set(field.key, selected);
       log(`Processing table field ${fieldIndex + 1}/${tableFields.length} (selectedChunks=${selected.length}).`);
       for (let offset = 0; offset < selected.length; offset += batchSize) {
         const batch = selected.slice(offset, offset + batchSize);
@@ -313,6 +450,10 @@ async function extractChunkedDocument({ text, fields, indexOptions, extractChunk
       values.push({
         ...base,
         value: rows,
+        ...(extractEvidence ? { tableAudit: {
+          scope: 'selected_chunks', selectedChunks: selected.length, totalChunks: chunks.length,
+          auditedChunks: 0, identifiedRows: 0, extractedRows: rows.length, configuredColumns: (field.columns || []).length, issues: [],
+        } } : {}),
         ...(extractEvidence ? {} : { sourceEvidence: candidates.map((candidate) => candidate.evidence) }),
         ...(contextEvidence.length ? { contextEvidence } : {}),
       });
@@ -327,12 +468,16 @@ async function extractChunkedDocument({ text, fields, indexOptions, extractChunk
       return [field.key, unique];
     }));
     if (extractEvidence) {
-      const rowGroups = tableFields.map((field, i) => ({ field, candidates: tableCandidates.get(field.key), value: values[i] }));
+      const rowGroups = tableFields.map((field, i) => ({ field, candidates: tableCandidates.get(field.key), value: values[i], selected: tableSelected.get(field.key) }));
       await attachEvidence({
         scalars: scalarFields.flatMap((field) => [...scalarUnique.get(field.key).values()].map((candidate) => ({ field, candidate }))),
         tables: rowGroups,
         extractEvidence, evidenceSliceSize, batchSize, metrics, log,
       });
+      for (const group of rowGroups) {
+        if (auditTable) await auditTableGroup(group, auditTable, metrics, log);
+        else group.value.tableAudit.issues.push({ code: 'audit_unavailable' });
+      }
     }
     const scalarValues = scalarFields.map((field) => {
       const base = { key: field.key, label: field.label, type: field.type };

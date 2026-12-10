@@ -16,7 +16,11 @@ function locateCells(field, findCandidates, sameRow) {
     return Object.entries(row).flatMap(([columnKey, value]) => {
       const text = normalized(value);
       if (!text || isContextValue(field, rowIndex, columnKey)) return [];
+      if ((field.tableAudit?.issues || []).some((issue) =>
+        issue.rowIndex === rowIndex && (!issue.columnKey || issue.columnKey === columnKey) &&
+        ['evidence_unavailable', 'row_unverified', 'column_unverified', 'cell_mismatch'].includes(issue.code))) return [];
       const evidence = field.sourceEvidence?.[rowIndex];
+      if (evidence === null) return [];
       if (evidence && !normalized(evidence.quote).includes(text)) return [];
       if (!candidateCache.has(text)) candidateCache.set(text, findCandidates(text));
       return [{ rowIndex, columnKey, text, candidates: candidateCache.get(text) }];

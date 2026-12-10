@@ -75,7 +75,7 @@ import { createDocumentRealtimeConnection } from './document-realtime';
 import { selectReviewCandidate } from './conflict-resolution';
 import { spreadsheetAxis } from './spreadsheet-layout';
 import { AuthUser, BusinessReviewSummary, DemoRequest, DisplayCurrency, DocumentType, ExtractedValue, ExtractionField, FieldType, IncomingDocument, PagedResult, ReasoningEffort, SubscriptionSummary, TableColumn, UserRole } from './types';
-import { removeTableCellLocation, removeTableRowLocations } from './table-cell-locations';
+import { isUnlocatedTableCell, removeTableCellLocation, removeTableRowLocations } from './table-cell-locations';
 
 GlobalWorkerOptions.workerSrc = new URL('pdfjs-dist/legacy/build/pdf.worker.mjs', import.meta.url).toString();
 
@@ -7887,6 +7887,7 @@ function ValidationScreen({
       cellLocations: tableEditCellLocations,
       sourceEvidence: [],
       contextEvidence: [],
+      tableAudit: undefined,
     };
     await persistExtractedData(next);
   }
@@ -8288,9 +8289,37 @@ function ValidationScreen({
                       </span>
                     )}
                   </div>
+                  {item.tableAudit && tableEditIndex !== index && (
+                    <div className="warning-text">
+                      <span>Table audit: {item.tableAudit.extractedRows} extracted rows, {item.tableAudit.identifiedRows} source rows identified, {item.tableAudit.configuredColumns} configured columns. Audited {item.tableAudit.auditedChunks} of {item.tableAudit.selectedChunks} selected chunks ({item.tableAudit.totalChunks} document chunks total). Results are AI-assisted; completeness is not guaranteed.</span>
+                      {item.tableAudit.issues.length > 0 && (
+                        <ul>
+                          {item.tableAudit.issues.map((issue, issueIndex) => (
+                            <li key={issueIndex}>
+                              {({
+                                evidence_unavailable: 'Row evidence is missing or invalid',
+                                audit_unavailable: 'Table audit could not be completed',
+                                audit_indeterminate: 'Table audit is uncertain',
+                                possible_missing_row: 'A source row may be missing',
+                                row_unverified: 'Extracted row could not be verified',
+                                column_unverified: 'Column could not be verified',
+                                cell_mismatch: 'Cell differs from the source or could not be matched',
+                              } as Record<string, string>)[issue.code] || 'Table audit issue'}
+                              {issue.rowIndex !== undefined ? `, row ${issue.rowIndex + 1}` : ''}
+                              {issue.columnKey ? `, column ${issue.columnKey}` : ''}
+                              {issue.chunkIndex !== undefined ? `, chunk ${issue.chunkIndex + 1}` : ''}.
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                      {item.tableAudit && tableEditIndex === index && <small>Saving this table clears its previous audit.</small>}
+                    </div>
+                  )}
+                  <small className="table-location-legend">Amber text indicates a value has no source location.</small>
                   {tableEditIndex === index ? (
                     <InlineTableEditor
                       rows={tableEditRows}
+                      locations={tableEditCellLocations}
                       selectionTarget={tableSelectionTarget}
                       selectingFromDocument={copyFromDocumentKey === item.key}
                       saving={isSavingValue}
@@ -8332,7 +8361,7 @@ function ValidationScreen({
                       }}
                     />
                   ) : (
-                    <TableValuePreview item={item} canEdit={!isLocked && !savingValueKey} onEdit={() => startTableEdit(index, item)}
+                    <TableValuePreview item={item} highlightUnlocated canEdit={!isLocked && !savingValueKey} onEdit={() => startTableEdit(index, item)}
                       onSelectCell={(rowIndex, column) => {
                         setActiveFieldKey(item.key);
                         setSelectedTableCell({ fieldKey: item.key, rowIndex, column });
@@ -9351,7 +9380,7 @@ function PdfViewer({
   );
 }
 
-function TableValuePreview({ item, canEdit, onEdit, onSelectCell }: { item: ExtractedValue; canEdit: boolean; onEdit: () => void; onSelectCell?: (rowIndex: number, column: string) => void }) {
+function TableValuePreview({ item, canEdit, onEdit, onSelectCell, highlightUnlocated = false }: { item: ExtractedValue; canEdit: boolean; onEdit: () => void; onSelectCell?: (rowIndex: number, column: string) => void; highlightUnlocated?: boolean }) {
   const rows = asTableRows(item.value);
   const columns = tableColumns(rows);
 
@@ -9386,11 +9415,14 @@ function TableValuePreview({ item, canEdit, onEdit, onSelectCell }: { item: Extr
             <tbody>
               {rows.map((row, rowIndex) => (
                 <tr key={rowIndex}>
-                  {columns.map((column) => (
-                    <td key={column}>{onSelectCell
-                      ? <button type="button" className="value-link" onClick={() => onSelectCell(rowIndex, column)}>{coerceValue(row[column] ?? '') || '\u00a0'}</button>
-                      : coerceValue(row[column] ?? '')}</td>
-                  ))}
+                  {columns.map((column) => {
+                    const unlocated = highlightUnlocated && isUnlocatedTableCell(row[column], item.cellLocations, rowIndex, column);
+                    return (
+                      <td key={column} className={unlocated ? 'unlocated-table-cell' : undefined} title={unlocated ? 'No source location' : undefined}>{onSelectCell
+                        ? <button type="button" className="value-link" aria-label={unlocated ? `${coerceValue(row[column])}, no source location` : undefined} onClick={() => onSelectCell(rowIndex, column)}>{coerceValue(row[column] ?? '') || '\u00a0'}</button>
+                        : coerceValue(row[column] ?? '')}</td>
+                    );
+                  })}
                 </tr>
               ))}
             </tbody>
@@ -9405,6 +9437,7 @@ function TableValuePreview({ item, canEdit, onEdit, onSelectCell }: { item: Extr
 
 function InlineTableEditor({
   rows,
+  locations,
   selectionTarget,
   selectingFromDocument,
   saving,
@@ -9417,6 +9450,7 @@ function InlineTableEditor({
   onSave,
 }: {
   rows: Record<string, unknown>[];
+  locations: NonNullable<ExtractedValue['cellLocations']>;
   selectionTarget: { rowIndex: number; column: string } | null;
   selectingFromDocument: boolean;
   saving: boolean;
@@ -9478,10 +9512,14 @@ function InlineTableEditor({
               {rows.map((row, rowIndex) => (
                 <tr key={rowIndex}>
                   {editableColumns.map((column) => (
-                    <td key={column} className={selectionTarget?.rowIndex === rowIndex && selectionTarget.column === column ? 'source-selection-target' : undefined}>
+                    <td key={column} className={[
+                      isUnlocatedTableCell(row[column], locations, rowIndex, column) ? 'unlocated-table-cell' : '',
+                      selectionTarget?.rowIndex === rowIndex && selectionTarget.column === column ? 'source-selection-target' : '',
+                    ].filter(Boolean).join(' ') || undefined}>
                       <div className="editable-table-cell">
                         <input
-                          aria-label={`Row ${rowIndex + 1}, ${column}`}
+                          aria-label={`Row ${rowIndex + 1}, ${column}${isUnlocatedTableCell(row[column], locations, rowIndex, column) ? ', no source location' : ''}`}
+                          title={isUnlocatedTableCell(row[column], locations, rowIndex, column) ? 'No source location' : undefined}
                           value={coerceValue(row[column] ?? '')}
                           disabled={saving}
                           onFocus={() => onSelectCell({ rowIndex, column })}

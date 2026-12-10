@@ -109,7 +109,19 @@ export class ExtractedValue {
   needsReview?: boolean;
 
   @Prop({ type: [Object], default: undefined })
-  sourceEvidence?: Array<{ start: number; end: number; quote: string }>;
+  sourceEvidence?: Array<{ start: number; end: number; quote: string } | null>;
+
+  @Prop({ type: Object, default: undefined })
+  tableAudit?: {
+    scope: 'selected_chunks';
+    selectedChunks: number;
+    totalChunks: number;
+    auditedChunks: number;
+    identifiedRows: number;
+    extractedRows: number;
+    configuredColumns: number;
+    issues: Array<{ code: string; rowIndex?: number; columnKey?: string; chunkIndex?: number }>;
+  };
 
   @Prop({ type: [Object], default: undefined })
   contextEvidence?: Array<{

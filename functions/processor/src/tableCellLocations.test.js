@@ -9,6 +9,17 @@ const path = require('node:path');
 
 const item = (text, x, y, page = 0) => ({ text, page, x, y, width: 0.05, height: 0.02 });
 
+test('does not locate a row or cell with missing or unsupported evidence', () => {
+  const items = [item('Apple', 0.1, 0.2), item('1', 0.4, 0.2)];
+  assert.deepEqual(spatialCellLocations({ type: 'table', value: [{ name: 'Apple' }], sourceEvidence: [null] }, items), []);
+  const field = {
+    type: 'table', value: [{ name: 'Apple', qty: 1 }],
+    sourceEvidence: [{ quote: 'Apple 1' }],
+    tableAudit: { issues: [{ code: 'cell_mismatch', rowIndex: 0, columnKey: 'qty' }] },
+  };
+  assert.deepEqual(spatialCellLocations(field, items).map((location) => location.columnKey), ['name']);
+});
+
 test('locates repeated values only with an unambiguous row anchor', () => {
   const field = { type: 'table', value: [{ name: 'Apple', qty: 1 }, { name: 'Pear', qty: 1 }] };
   const locations = spatialCellLocations(field, [
