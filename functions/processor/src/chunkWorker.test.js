@@ -31,7 +31,9 @@ test('routes large prepared text through the separate chunk worker', async () =>
   });
   let embeddingFails = false;
   let embeddingCalls = 0;
+  let embeddingCalls = 0;
   stub('./classifier', { embedText: async () => {
+    embeddingCalls += 1;
     embeddingCalls += 1;
     if (embeddingFails) throw new Error('Embedding service unavailable');
     return {
@@ -104,6 +106,16 @@ test('routes large prepared text through the separate chunk worker', async () =>
         }],
       };
     }
+    if (prompt.includes('Extract the scalar fields')) {
+      value = {
+        fields: [{
+          key: 'invoice_number',
+          value: target.includes('Invoice: A1') ? 'A1' : '',
+          evidence: target.includes('Invoice: A1') ? 'Invoice: A1' : '',
+          confidence: 0.95,
+        }],
+      };
+    }
     if (prompt.includes('Return this exact shape:')) {
       value = { fields: [{ key: 'invoice_number', value: 'A1', confidence: 0.95 }] };
     }
@@ -122,6 +134,8 @@ test('routes large prepared text through the separate chunk worker', async () =>
     const outputs = new Map();
     const errors = [];
     const logs = [];
+    const warnings = [];
+    const context = { extraOutputs: outputs, warn: (message) => warnings.push(message), info: (message) => logs.push(message), error: (message) => errors.push(message) };
     const warnings = [];
     const context = { extraOutputs: outputs, warn: (message) => warnings.push(message), info: (message) => logs.push(message), error: (message) => errors.push(message) };
     await registrations.get('extractDocument').handler({ documentId: String(document._id) }, context);
@@ -143,6 +157,7 @@ test('routes large prepared text through the separate chunk worker', async () =>
     assert.equal(document.extractedData[0].sourceEvidence[0].quote, 'Invoice: A1');
     assert.equal(document.processingMetrics.embeddingCostUsd, 0.04);
     assert.equal(recorded, 1);
+    assert.ok(logs.some((message) => message.includes('Processing scalar fields')));
     assert.ok(logs.some((message) => message.includes('Processing scalar fields')));
     assert.ok(logs.some((message) => message.includes('batchSize=1')));
     assert.ok(logs.every((message) => message.startsWith(`[correlationId=${document._id}]`)));

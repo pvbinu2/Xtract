@@ -74,6 +74,7 @@ import { api, authToken, SESSION_EXPIRED_EVENT, AppConfigPayload, clearAuthToken
 import { createDocumentRealtimeConnection } from './document-realtime';
 import { selectReviewCandidate } from './conflict-resolution';
 import { spreadsheetAxis } from './spreadsheet-layout';
+import { spreadsheetAxis } from './spreadsheet-layout';
 import { AuthUser, BusinessReviewSummary, DemoRequest, DisplayCurrency, DocumentType, ExtractedValue, ExtractionField, FieldType, IncomingDocument, PagedResult, ReasoningEffort, SubscriptionSummary, TableColumn, UserRole } from './types';
 import { isUnlocatedTableCell, removeTableCellLocation, removeTableRowLocations } from './table-cell-locations';
 
@@ -779,6 +780,7 @@ function OperationsApp() {
         classificationModel: saved.classificationModel || lowCostOpenAIModel,
         classificationReasoningEffort: saved.classificationReasoningEffort || 'low',
         classificationMode: saved.classificationMode === 'llm' || saved.classificationMode === 'rag' || saved.classificationMode === 'auto' ? saved.classificationMode : 'vector',
+        classificationMode: saved.classificationMode === 'llm' || saved.classificationMode === 'rag' || saved.classificationMode === 'auto' ? saved.classificationMode : 'vector',
         classificationRagTopK: Math.min(50, Math.max(1, Number(saved.classificationRagTopK) || 5)),
         classificationLowConfidenceFallbackEnabled: Boolean(saved.classificationLowConfidenceFallbackEnabled),
         classificationLowConfidenceThreshold: Math.min(100, Math.max(1, Number(saved.classificationLowConfidenceThreshold) || 60)),
@@ -843,6 +845,7 @@ function OperationsApp() {
             vectorDatabaseApiKeyConfigured: Boolean(parsed.vectorDatabaseApiKeyConfigured),
             classificationModel: parsed.classificationModel || lowCostOpenAIModel,
             classificationReasoningEffort: parsed.classificationReasoningEffort || 'low',
+            classificationMode: parsed.classificationMode === 'llm' || parsed.classificationMode === 'rag' || parsed.classificationMode === 'auto' ? parsed.classificationMode : 'vector',
             classificationMode: parsed.classificationMode === 'llm' || parsed.classificationMode === 'rag' || parsed.classificationMode === 'auto' ? parsed.classificationMode : 'vector',
             classificationRagTopK: Math.min(50, Math.max(1, Number(parsed.classificationRagTopK) || 5)),
             classificationLowConfidenceFallbackEnabled: Boolean(parsed.classificationLowConfidenceFallbackEnabled),
@@ -3547,8 +3550,10 @@ function ClassificationModeControls({
           <option value="llm">LLM classification (all types)</option>
           <option value="rag">RAG classification</option>
           <option value="auto">Auto classification</option>
+          <option value="auto">Auto classification</option>
         </select>
       </label>
+      {(config.classificationMode === 'rag' || config.classificationMode === 'auto') && (
       {(config.classificationMode === 'rag' || config.classificationMode === 'auto') && (
         <label>
           RAG top results
@@ -3675,10 +3680,13 @@ function ConfigurationScreen({
     { id: 'summary', label: 'Summary', icon: Gauge },
     { id: 'processing', label: 'Processing', icon: ScanText },
     { id: 'downstream', label: 'Downstream', icon: Network },
+    { id: 'processing', label: 'Processing', icon: ScanText },
+    { id: 'downstream', label: 'Downstream', icon: Network },
     { id: 'ai', label: 'AI Services', icon: Sparkles },
     { id: 'scaling', label: 'Scaling', icon: TrendingUp },
     { id: 'caching', label: 'Caching', icon: Database },
     { id: 'encryption', label: 'Encryption', icon: ShieldCheck },
+    { id: 'deployment', label: 'Operating model', icon: Building2 },
     { id: 'deployment', label: 'Operating model', icon: Building2 },
   ] as const;
   const pdfIngestionTypes = config.ingestionFileTypes.filter((fileType) => fileType.mimeTypes.includes('application/pdf'));
@@ -4761,6 +4769,9 @@ function ClassificationScreen({
                   ? `Top vector result using ${embeddingModelLabel(config)}; large documents use all retrieved types and an LLM decision.`
                   : config.classificationMode === 'rag'
                     ? `LLM chooses from the top ${config.classificationRagTopK} vector results, or all retrieved types for large documents.`
+                    : config.classificationMode === 'auto'
+                      ? `Select the top type above 90% when it leads by at least 20 percentage points or is the only result; otherwise use RAG (top ${config.classificationRagTopK}). Large documents use the LLM.`
+                      : 'LLM chooses from all configured document types.'}
                     : config.classificationMode === 'auto'
                       ? `Select the top type above 90% when it leads by at least 20 percentage points or is the only result; otherwise use RAG (top ${config.classificationRagTopK}). Large documents use the LLM.`
                       : 'LLM chooses from all configured document types.'}
@@ -6607,6 +6618,12 @@ function DocumentList({
     if (latestDocument && latestDocument !== flowTarget) setFlowTarget(latestDocument);
   }, [documents, flowTarget]);
 
+  useEffect(() => {
+    if (!flowTarget) return;
+    const latestDocument = documents.find((document) => document._id === flowTarget._id);
+    if (latestDocument && latestDocument !== flowTarget) setFlowTarget(latestDocument);
+  }, [documents, flowTarget]);
+
   const reclassifyAvailableTypes = documentTypes.filter((type) => type.category === reclassifyCategory);
   const selectedDocuments = documents.filter((document) => selectedDocumentIds.has(document._id));
   const selectedUnlockedDocuments = selectedDocuments.filter(
@@ -7284,6 +7301,7 @@ function DocumentFlowDialog({
   onClose: () => void;
 }) {
   const [showErrorDetails, setShowErrorDetails] = useState(false);
+  const [showErrorDetails, setShowErrorDetails] = useState(false);
   const baseStages = [
     { key: 'received', label: 'Received', startedStatus: 'received', completedStatus: 'received' },
     { key: 'preprocessed', label: 'Preprocessed', startedStatus: 'preprocessing_started', completedStatus: 'preprocessing_completed' },
@@ -7334,6 +7352,141 @@ function DocumentFlowDialog({
   const processingTimeIncludingQueue = Math.max(0, processingEnd - processingStart);
 
   return (
+    <>
+      <div className="modal-backdrop" role="dialog" aria-modal="true" onClick={onClose}>
+        <section className="confirm-modal document-flow-modal" onClick={(event) => event.stopPropagation()}>
+          <div className="modal-heading">
+            <div>
+              <h2>Document flow</h2>
+              <p>{document.originalName}</p>
+            </div>
+            <button className="icon-button" title="Close document flow" onClick={onClose}>
+              <X size={17} />
+            </button>
+          </div>
+          <div className="document-flow-summary">
+            <div>
+              <span>Processing time</span>
+              <strong>{formatDurationMilliseconds(processingTimeExcludingQueue)}</strong>
+              <small>{isUnsupported ? 'Processing was not started' : 'Function execution only'}</small>
+            </div>
+            {!isUnsupported && (
+              <div>
+                <span>Total elapsed time</span>
+                <strong>{formatDurationMilliseconds(processingTimeIncludingQueue)}</strong>
+                <small>Including queue wait</small>
+              </div>
+            )}
+          </div>
+          {document.status === 'failed' && (
+            <div className="document-flow-error">
+              <AlertTriangle size={18} />
+              <span>Document processing failed.</span>
+              <button type="button" className="document-error-link" onClick={() => setShowErrorDetails(true)}>
+                View error details
+              </button>
+            </div>
+          )}
+          <div className="document-flow">
+            {visibleStages.map((stage, index) => {
+              const timing = stage.timing;
+              const nextStage = visibleStages[index + 1];
+              const nextTiming = nextStage?.timing;
+              const isCurrent = document.status === stage.startedStatus;
+              const completed = Boolean(timing?.endTime);
+              const showQueueWait = Boolean(nextStage && timing?.endTime && nextTiming?.startTime);
+              return (
+                <Fragment key={stage.key}>
+                  <div className={`document-flow-stage ${isCurrent ? stage.startedStatus : stage.completedStatus}${isCurrent ? ' current' : ''}${completed ? ' completed' : ''}`}>
+                    <div className="document-flow-marker">
+                      {completed ? <CheckCircle2 size={18} /> : <Clock3 size={18} />}
+                      {index < visibleStages.length - 1 || visibleTerminalStatuses.length > 0 ? <span /> : null}
+                    </div>
+                    <div className="document-flow-stage-card">
+                      <div className="document-flow-stage-heading">
+                        <strong>{stage.label}</strong>
+                        <span>{completed ? 'Completed' : isCurrent ? 'In progress' : timing ? 'Started' : 'Not started'}</span>
+                      </div>
+                      <dl>
+                        <div>
+                          <dt>Start time</dt>
+                          <dd>{formatStageTimestamp(timing?.startTime)}</dd>
+                        </div>
+                        <div>
+                          <dt>End time</dt>
+                          <dd>{formatStageTimestamp(timing?.endTime)}</dd>
+                        </div>
+                        <div>
+                          <dt>Duration</dt>
+                          <dd>{formatStageDuration(timing?.startTime, timing?.endTime)}</dd>
+                        </div>
+                      </dl>
+                    </div>
+                  </div>
+                  {showQueueWait && (
+                    <div className="document-queue-wait">
+                      <div className="document-queue-wait-icon">
+                        <Clock3 size={16} />
+                      </div>
+                      <div>
+                        <strong>Queue wait for {nextStage.label}</strong>
+                        <span>
+                          {formatStageTimestamp(timing?.endTime)}
+                          {' → '}
+                          {nextTiming?.startTime ? formatStageTimestamp(nextTiming.startTime) : 'Waiting'}
+                        </span>
+                      </div>
+                      <em>{formatStageDuration(timing?.endTime, nextTiming?.startTime)}</em>
+                    </div>
+                  )}
+                </Fragment>
+              );
+            })}
+            {visibleTerminalStatuses.map((status, index) => {
+              const timing = [...recordedTimings].reverse().find((item) => item.status === status);
+              return (
+                <div className={`document-flow-stage ${status} completed`} key={status}>
+                  <div className="document-flow-marker">
+                    <CheckCircle2 size={18} />
+                    {index < visibleTerminalStatuses.length - 1 && <span />}
+                  </div>
+                  <div className="document-flow-stage-card">
+                    <div className="document-flow-stage-heading">
+                      <strong>{documentStatusLabel(status)}</strong>
+                      <span>Completed</span>
+                    </div>
+                    <dl>
+                      <div><dt>Start time</dt><dd>{formatStageTimestamp(timing?.startTime)}</dd></div>
+                      <div><dt>End time</dt><dd>{formatStageTimestamp(timing?.endTime)}</dd></div>
+                      <div><dt>Duration</dt><dd>{formatStageDuration(timing?.startTime, timing?.endTime)}</dd></div>
+                    </dl>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      </div>
+      {showErrorDetails && (
+        <div className="modal-backdrop document-error-backdrop" role="dialog" aria-modal="true" onClick={() => setShowErrorDetails(false)}>
+          <section className="confirm-modal document-error-modal" onClick={(event) => event.stopPropagation()}>
+            <div className="modal-heading">
+              <div>
+                <h2>Document error details</h2>
+                <p>{document.originalName}</p>
+              </div>
+              <button type="button" className="icon-button" title="Close error details" onClick={() => setShowErrorDetails(false)}>
+                <X size={17} />
+              </button>
+            </div>
+            <pre className="document-error-content">{document.error || 'No error details were recorded for this failed document.'}</pre>
+            <div className="modal-actions">
+              <button type="button" onClick={() => setShowErrorDetails(false)}>Close</button>
+            </div>
+          </section>
+        </div>
+      )}
+    </>
     <>
       <div className="modal-backdrop" role="dialog" aria-modal="true" onClick={onClose}>
         <section className="confirm-modal document-flow-modal" onClick={(event) => event.stopPropagation()}>
@@ -7752,6 +7905,7 @@ function ValidationScreen({
     setTableEditCellReferences([]);
     setTableSelectionTarget(null);
     setCopyFromDocumentKey(document?.workbookArtifactBlobName ? item.key : null);
+    setCopyFromDocumentKey(document?.workbookArtifactBlobName ? item.key : null);
     setActiveFieldKey(item.key);
     setEditingValueKey(item.key);
     setEditingValueDraft(coerceValue(item.value));
@@ -8069,6 +8223,7 @@ function ValidationScreen({
                   ? values.find((item) => item.key === activeFieldKey)?.cellLocations?.find((item) => item.rowIndex === selectedTableCell.rowIndex && item.columnKey === selectedTableCell.column)?.cellReferences || []
                 : values.find((item) => item.key === activeFieldKey)?.cellReferences || []}
             selectionMode={copyFromDocumentKey !== null}
+            selectionTarget={`${copyFromDocumentKey ?? ''}:${tableSelectionTarget?.rowIndex ?? ''}:${tableSelectionTarget?.column ?? ''}`}
             selectionTarget={`${copyFromDocumentKey ?? ''}:${tableSelectionTarget?.rowIndex ?? ''}:${tableSelectionTarget?.column ?? ''}`}
             onReplaceSelection={({ text, reference }) => {
               if (tableSelectionTarget) {
@@ -8691,10 +8846,12 @@ function spreadsheetCellCoordinates(address: string) {
 }
 
 function SpreadsheetViewer({ documentId, navigation, activeReferences, selectionMode, selectionTarget, onReplaceSelection, onAppendSelection, onNotify }: {
+function SpreadsheetViewer({ documentId, navigation, activeReferences, selectionMode, selectionTarget, onReplaceSelection, onAppendSelection, onNotify }: {
   documentId: string;
   navigation?: ReactNode;
   activeReferences: NonNullable<ExtractedValue['cellReferences']>;
   selectionMode: boolean;
+  selectionTarget?: string;
   selectionTarget?: string;
   onReplaceSelection: (selection: { text: string; reference: NonNullable<ExtractedValue['cellReferences']>[number] }) => void;
   onAppendSelection: (selection: { text: string; reference: NonNullable<ExtractedValue['cellReferences']>[number] }) => void;
@@ -8705,8 +8862,12 @@ function SpreadsheetViewer({ documentId, navigation, activeReferences, selection
   const [sheetIndex, setSheetIndex] = useState(0);
   const [viewport, setViewport] = useState({ top: 0, left: 0, width: 0, height: 0 });
   const [sheetSizes, setSheetSizes] = useState<Record<number, { rows: Record<number, number>; columns: Record<number, number> }>>({});
+  const [viewport, setViewport] = useState({ top: 0, left: 0, width: 0, height: 0 });
+  const [sheetSizes, setSheetSizes] = useState<Record<number, { rows: Record<number, number>; columns: Record<number, number> }>>({});
   const [selection, setSelection] = useState<{ startRow: number; startColumn: number; endRow: number; endColumn: number } | null>(null);
   const [selecting, setSelecting] = useState(false);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const resizeRef = useRef<{ axis: 'rows' | 'columns'; index: number; start: number; size: number; pointerId: number } | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const resizeRef = useRef<{ axis: 'rows' | 'columns'; index: number; start: number; size: number; pointerId: number } | null>(null);
   const rowHeight = 32;
@@ -8714,6 +8875,7 @@ function SpreadsheetViewer({ documentId, navigation, activeReferences, selection
 
   useEffect(() => {
     let cancelled = false;
+    setMetadata(null); setSheet(null); setSelection(null); setSheetSizes({});
     setMetadata(null); setSheet(null); setSelection(null); setSheetSizes({});
     api.documentWorkbook(documentId).then((result) => {
       if (cancelled) return;
@@ -8727,11 +8889,85 @@ function SpreadsheetViewer({ documentId, navigation, activeReferences, selection
     if (!metadata?.sheets.some((candidate) => candidate.index === sheetIndex)) return;
     let cancelled = false;
     setSheet(null); setSelection(null);
+    setSheet(null); setSelection(null);
     api.documentWorkbookSheet(documentId, sheetIndex).then((result) => !cancelled && setSheet(result))
       .catch((error) => !cancelled && onNotify(error instanceof Error ? error.message : 'Failed to load worksheet', 'error'));
     return () => { cancelled = true; };
   }, [documentId, metadata, sheetIndex]);
 
+  useEffect(() => {
+    setSelection(null);
+    setSelecting(false);
+  }, [selectionMode, selectionTarget]);
+
+  useEffect(() => {
+    if (!selecting) return;
+    const stopSelecting = () => setSelecting(false);
+    window.addEventListener('pointerup', stopSelecting);
+    window.addEventListener('pointercancel', stopSelecting);
+    return () => {
+      window.removeEventListener('pointerup', stopSelecting);
+      window.removeEventListener('pointercancel', stopSelecting);
+    };
+  }, [selecting]);
+
+  useEffect(() => {
+    const element = scrollRef.current;
+    if (!element) return;
+    const updateViewport = () => setViewport({ top: element.scrollTop, left: element.scrollLeft, width: element.clientWidth, height: element.clientHeight });
+    updateViewport();
+    const observer = new ResizeObserver(updateViewport);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [sheet]);
+
+  const sizes = sheetSizes[sheetIndex];
+  const rowAxis = useMemo(() => spreadsheetAxis(sheet?.rowCount ?? 0, rowHeight, sizes?.rows ?? {}), [sheet, sizes]);
+  const columnAxis = useMemo(() => spreadsheetAxis(sheet?.columnCount ?? 0, columnWidth, sizes?.columns ?? {}), [sheet, sizes]);
+  const resize = (axis: 'rows' | 'columns', index: number, size: number) => {
+    const minimum = axis === 'rows' ? 24 : 48;
+    const nextSize = Math.max(minimum, Math.min(2000, Math.round(size)));
+    setSheetSizes((current) => {
+      const currentSheet = current[sheetIndex] ?? { rows: {}, columns: {} };
+      return { ...current, [sheetIndex]: { ...currentSheet, [axis]: { ...currentSheet[axis], [index]: nextSize } } };
+    });
+  };
+  const resizeHandle = (axis: 'rows' | 'columns', index: number, size: number, label: string) => (
+    <span
+      className={`spreadsheet-resize-handle ${axis}`}
+      role="separator"
+      tabIndex={0}
+      aria-label={`Resize ${label}`}
+      aria-orientation={axis === 'columns' ? 'vertical' : 'horizontal'}
+      aria-valuemin={axis === 'rows' ? 24 : 48}
+      aria-valuemax={2000}
+      aria-valuenow={size}
+      onPointerDown={(event) => {
+        if (event.button !== 0) return;
+        event.preventDefault();
+        event.stopPropagation();
+        resizeRef.current = { axis, index, size, start: axis === 'columns' ? event.clientX : event.clientY, pointerId: event.pointerId };
+        event.currentTarget.setPointerCapture(event.pointerId);
+      }}
+      onPointerMove={(event) => {
+        const drag = resizeRef.current;
+        if (!drag || drag.pointerId !== event.pointerId) return;
+        resize(drag.axis, drag.index, drag.size + (drag.axis === 'columns' ? event.clientX : event.clientY) - drag.start);
+      }}
+      onPointerUp={(event) => {
+        if (resizeRef.current?.pointerId === event.pointerId) resizeRef.current = null;
+      }}
+      onPointerCancel={() => { resizeRef.current = null; }}
+      onLostPointerCapture={() => { resizeRef.current = null; }}
+      onKeyDown={(event) => {
+        const increase = axis === 'columns' ? 'ArrowRight' : 'ArrowDown';
+        const decrease = axis === 'columns' ? 'ArrowLeft' : 'ArrowUp';
+        if (event.key !== increase && event.key !== decrease) return;
+        event.preventDefault();
+        resize(axis, index, size + (event.key === increase ? 10 : -10));
+      }}
+    />
+  );
   useEffect(() => {
     setSelection(null);
     setSelecting(false);
@@ -8829,6 +9065,8 @@ function SpreadsheetViewer({ documentId, navigation, activeReferences, selection
   };
   const rows = rowAxis.visible(viewport.top, Math.max(0, viewport.height - rowHeight));
   const columns = columnAxis.visible(viewport.left, Math.max(0, viewport.width - 52));
+  const rows = rowAxis.visible(viewport.top, Math.max(0, viewport.height - rowHeight));
+  const columns = columnAxis.visible(viewport.left, Math.max(0, viewport.width - 52));
 
   return <div className="spreadsheet-viewer">
     <div className="document-viewer-navigation">
@@ -8838,8 +9076,12 @@ function SpreadsheetViewer({ documentId, navigation, activeReferences, selection
     </div>
     </div>
     {selectionMode && <div className="spreadsheet-selection-hint" role="status">Select a cell or drag across a range, then choose Replace or Append. Save the entity when finished.</div>}
+    {selectionMode && <div className="spreadsheet-selection-hint" role="status">Select a cell or drag across a range, then choose Replace or Append. Save the entity when finished.</div>}
     {!sheet && <div className="pdf-page-state">Loading worksheet.</div>}
     {sheet && sheet.rowCount === 0 && <div className="pdf-page-state">This worksheet is empty.</div>}
+    {sheet && sheet.rowCount > 0 && <div className="spreadsheet-scroll" ref={scrollRef} onScroll={(event) => {
+      const element = event.currentTarget;
+      setViewport({ top: element.scrollTop, left: element.scrollLeft, width: element.clientWidth, height: element.clientHeight });
     {sheet && sheet.rowCount > 0 && <div className="spreadsheet-scroll" ref={scrollRef} onScroll={(event) => {
       const element = event.currentTarget;
       setViewport({ top: element.scrollTop, left: element.scrollLeft, width: element.clientWidth, height: element.clientHeight });
@@ -8849,7 +9091,16 @@ function SpreadsheetViewer({ documentId, navigation, activeReferences, selection
           {spreadsheetColumnName(column)}
           {resizeHandle('columns', column, columnAxis.size(column), `column ${spreadsheetColumnName(column)}`)}
         </div>)}
+      <div className="spreadsheet-canvas" style={{ width: 52 + columnAxis.offset(sheet.columnCount), height: 32 + rowAxis.offset(sheet.rowCount) }}>
+        {columns.map((column) => <div className="spreadsheet-column-heading" key={column} style={{ left: 52 + columnAxis.offset(column), top: viewport.top, width: columnAxis.size(column) }}>
+          {spreadsheetColumnName(column)}
+          {resizeHandle('columns', column, columnAxis.size(column), `column ${spreadsheetColumnName(column)}`)}
+        </div>)}
         {rows.map((row) => <Fragment key={row}>
+          <div className="spreadsheet-row-heading" style={{ left: viewport.left, top: 32 + rowAxis.offset(row), height: rowAxis.size(row) }}>
+            {row + 1}
+            {resizeHandle('rows', row, rowAxis.size(row), `row ${row + 1}`)}
+          </div>
           <div className="spreadsheet-row-heading" style={{ left: viewport.left, top: 32 + rowAxis.offset(row), height: rowAxis.size(row) }}>
             {row + 1}
             {resizeHandle('rows', row, rowAxis.size(row), `row ${row + 1}`)}
@@ -8867,6 +9118,9 @@ function SpreadsheetViewer({ documentId, navigation, activeReferences, selection
             return <div key={column} className={`spreadsheet-cell${selectionMode ? ' selectable' : ''}${selected ? ' selected' : ''}${active ? ' active' : ''}`}
               style={{ left: 52 + columnAxis.offset(column), top: 32 + rowAxis.offset(row), width: columnAxis.size(column), height: rowAxis.size(row) }}
               onPointerDown={(event) => { if (selectionMode && event.button === 0) { event.preventDefault(); setSelecting(true); setSelection({ startRow: row, startColumn: column, endRow: row, endColumn: column }); } }}
+            return <div key={column} className={`spreadsheet-cell${selectionMode ? ' selectable' : ''}${selected ? ' selected' : ''}${active ? ' active' : ''}`}
+              style={{ left: 52 + columnAxis.offset(column), top: 32 + rowAxis.offset(row), width: columnAxis.size(column), height: rowAxis.size(row) }}
+              onPointerDown={(event) => { if (selectionMode && event.button === 0) { event.preventDefault(); setSelecting(true); setSelection({ startRow: row, startColumn: column, endRow: row, endColumn: column }); } }}
               onPointerEnter={() => { if (selectionMode && selecting) setSelection((current) => current ? { ...current, endRow: row, endColumn: column } : current); }}>
               {cellMap.get(`${row}:${column}`) || ''}
             </div>;
@@ -8876,6 +9130,8 @@ function SpreadsheetViewer({ documentId, navigation, activeReferences, selection
     </div>}
     {selectionMode && range && <div className="spreadsheet-selection-actions">
       <button onClick={async () => { const payload = selectedPayload(); if (!payload?.text) return; try { await navigator.clipboard.writeText(payload.text); onNotify('Selected cells copied', 'success'); } catch { onNotify('Clipboard access failed', 'error'); } }}>Copy</button>
+      <button onClick={() => { const payload = selectedPayload(); if (payload?.text) { onReplaceSelection(payload); setSelection(null); } }}>Replace</button>
+      <button onClick={() => { const payload = selectedPayload(); if (payload?.text) { onAppendSelection(payload); setSelection(null); } }}>Append</button>
       <button onClick={() => { const payload = selectedPayload(); if (payload?.text) { onReplaceSelection(payload); setSelection(null); } }}>Replace</button>
       <button onClick={() => { const payload = selectedPayload(); if (payload?.text) { onAppendSelection(payload); setSelection(null); } }}>Append</button>
     </div>}

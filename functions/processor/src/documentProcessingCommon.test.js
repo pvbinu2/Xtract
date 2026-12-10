@@ -1,6 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { extractedDataUpdate, readExtractedData, recordDocumentProcessingError, transitionDocumentStatus } = require('./documentProcessingCommon');
+const { extractedDataUpdate, readExtractedData, recordDocumentProcessingError, transitionDocumentStatus } = require('./documentProcessingCommon');
 
 test('guarded transition atomically updates status and unsets fields', async () => {
   const calls = [];

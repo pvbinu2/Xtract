@@ -99,6 +99,15 @@ edge of a row heading to resize it. The resize handles also support arrow keys.
 Sizes are kept separately for each sheet while the viewer is open; they do not
 change the source workbook.
 
+On the validation page, edit an entity to enable workbook selection. Select a
+cell or drag across a range, choose **Replace** or **Append**, then save the
+entity. For table fields, edit the table and select the target cell first.
+
+In the workbook viewer, drag the right edge of a column heading or the bottom
+edge of a row heading to resize it. The resize handles also support arrow keys.
+Sizes are kept separately for each sheet while the viewer is open; they do not
+change the source workbook.
+
 ### Real-time Document Status
 
 Document status changes are broadcast through the self-hosted ASP.NET Core SignalR service in `services/realtime`. Docker Compose exposes the hub at `http://127.0.0.1:5080/hubs/documents`. The hub validates the same JWT issued by the API and accepts backend broadcasts through a separately protected internal endpoint.
@@ -256,6 +265,37 @@ If any command fails, do not recreate the old container until the data has
 been inspected. Keep the backup until the migrated containers and blobs have
 been verified.
 
+Azurite stores local blobs, queues, and tables in the `azurite-data` Docker
+volume. Container restarts and ordinary `docker compose down` preserve this
+volume; `docker compose down -v`, volume removal, or resetting Docker's data
+deletes it. Back up the volume if the data is important.
+
+If upgrading from a Compose configuration without `--location /data`, migrate
+the existing Azurite data **before recreating** the container. Stop dependent
+applications first, then run these commands from the repository directory. The
+backup directory must not already exist. The copy into the volume refuses to
+run if the volume is not empty; in that case, inspect and back up both data
+sets before deciding how to proceed.
+
+```bash
+(
+set -e
+mkdir azurite-backup
+AZURITE_VOLUME=$(docker inspect xtract-azurite --format '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Name}}{{end}}{{end}}')
+test -n "$AZURITE_VOLUME"
+docker compose stop azurite
+docker cp xtract-azurite:/opt/azurite/. ./azurite-backup
+docker run --rm -v "$(pwd)/azurite-backup:/backup:ro" \
+  -v "$AZURITE_VOLUME:/data" --entrypoint sh mcr.microsoft.com/azure-storage/azurite:3.34.0 -c \
+  'test -z "$(ls -A /data)" || { echo "Azurite volume is not empty; migration stopped." >&2; exit 1; }; test -f /backup/__azurite_db_blob__.json || { echo "Old Azurite database not found; migration stopped." >&2; exit 1; }; find /backup -maxdepth 1 \( -name "__azurite_db_*" -o -name "__blobstorage__" -o -name "__queuestorage__" \) -exec sh -c '"'"'cp -a "$@" /data/'"'"' sh {} +'
+docker compose up -d --no-deps azurite
+)
+```
+
+If any command fails, do not recreate the old container until the data has
+been inspected. Keep the backup until the migrated containers and blobs have
+been verified.
+
 The Service Bus emulator exposes AMQP on port `5672` and its health endpoint at `http://127.0.0.1:5300/health`. Its queues are declared in `servicebus-emulator-config.json`; emulator data is intentionally non-persistent.
 
 After changing the queue configuration, recreate the emulator with `docker compose up -d --no-deps --force-recreate servicebus-emulator`. This interrupts processing and discards emulator messages.
@@ -333,6 +373,7 @@ Document processing always runs through the Azure Function worker and Service Bu
 ### Large-document extraction
 
 Under **Configuration → Processing**, enable **Chunked extraction** to use hybrid vector and keyword retrieval for OCR and Markdown text at or above the configured character threshold (24,000 by default). Smaller documents retain the existing extraction path; direct PDF processing and spreadsheets are not chunked. Reprocess existing documents to prepare complete text. Scalar fields are extracted together, and each table is searched separately using its description and column names/descriptions. Extraction runs on the retrieved chunks and their immediate neighbors; rows in chunks not retrieved may be missed. Conflicting scalar values must be reviewed before validation.
+Under **Configuration → Processing**, enable **Chunked extraction** to use hybrid vector and keyword retrieval for OCR and Markdown text at or above the configured character threshold (24,000 by default). Smaller documents retain the existing extraction path; direct PDF processing and spreadsheets are not chunked. Reprocess existing documents to prepare complete text. Scalar fields are extracted together, and each table is searched separately using its description and column names/descriptions. Extraction runs on the retrieved chunks and their immediate neighbors; rows in chunks not retrieved may be missed. Conflicting scalar values must be reviewed before validation.
 
 On the validation page, select a conflicting candidate to save it with its source evidence, or edit the value manually. Selecting a candidate clears any previous page highlight.
 
@@ -374,6 +415,7 @@ An optional second argument sets the blob name. Uploading directly through Stora
 
 ### Production messaging infrastructure
 
+Deploy `infra/messaging.bicep` into the resource group containing the existing storage account. Supply the storage account name, globally unique Service Bus namespace name, and the API and Function App managed-identity principal IDs. The module creates the required `trigger`, `processing`, `train`, and `eventgrid-deadletter` blob containers with public access disabled, a Premium namespace, seven queues, managed-identity RBAC, and an Event Grid system topic filtered to committed blobs in the `trigger` container. It also grants the Function App identity the storage roles required for identity-based host storage and the blob trigger; Storage Account Contributor includes access to account keys.
 Deploy `infra/messaging.bicep` into the resource group containing the existing storage account. Supply the storage account name, globally unique Service Bus namespace name, and the API and Function App managed-identity principal IDs. The module creates the required `trigger`, `processing`, `train`, and `eventgrid-deadletter` blob containers with public access disabled, a Premium namespace, seven queues, managed-identity RBAC, and an Event Grid system topic filtered to committed blobs in the `trigger` container. It also grants the Function App identity the storage roles required for identity-based host storage and the blob trigger; Storage Account Contributor includes access to account keys.
 
 Set `AZURE_USE_MANAGED_IDENTITY=true`, `AZURE_STORAGE_ACCOUNT_NAME=<storage-account>`, and `SERVICE_BUS_FULLY_QUALIFIED_NAMESPACE=<namespace>.servicebus.windows.net` on both the API and Function App. For a user-assigned identity, also set `AZURE_CLIENT_ID` to its client ID; omit it for a system-assigned identity. The identity needs Blob Storage and Service Bus data-plane roles.
@@ -431,6 +473,7 @@ http://docling-markdown:7072/api/extract-markdown
 - When using Ollama from Docker Compose, set the app configuration's Ollama base URL to `http://host.docker.internal:11434`. The `xtract-apps` service also defaults `OLLAMA_MODEL=llama3.2` and `OLLAMA_EMBEDDING_MODEL=qwen3-embedding:4b`.
 - If no OpenAI key is configured, the app falls back to deterministic mock values for local UI testing.
 - Classification mode is configured in the application: **Vector** selects Qdrant's top result, **LLM** sends all eligible document types to the model, and **RAG** sends the configured top-K vector-retrieved types to the model. When the complete text exceeds the embedding model's input window, Vector and RAG search every chunk, combine all retrieved eligible types, and use the LLM to choose among them. Long text is summarized in sections before the final LLM decision; this incurs additional model calls and cost. Complete text is prepared independently of the chunked-extraction setting, and older incomplete artifacts are regenerated for classification. Large-document classification requires a configured LLM; if candidates do not fit its context, processing fails rather than silently dropping types.
+- **Auto** searches vectors first. For documents that fit the embedding window, it selects the best eligible type directly when its score is above 90% and at least 20 percentage points above the next distinct eligible type, or when no second eligible type exists. Otherwise it uses the RAG flow and its top-K setting. If the optional low-confidence fallback is enabled and triggered, all eligible types are sent to the LLM instead. Large documents always use the existing chunked RAG/LLM flow. If the search cannot establish whether a second eligible type exists, Auto uses RAG rather than assuming there is none.
 - **Auto** searches vectors first. For documents that fit the embedding window, it selects the best eligible type directly when its score is above 90% and at least 20 percentage points above the next distinct eligible type, or when no second eligible type exists. Otherwise it uses the RAG flow and its top-K setting. If the optional low-confidence fallback is enabled and triggered, all eligible types are sent to the LLM instead. Large documents always use the existing chunked RAG/LLM flow. If the search cannot establish whether a second eligible type exists, Auto uses RAG rather than assuming there is none.
 - Optional classifier tuning env vars include `CLASSIFIER_EMBED_TEXT_LIMIT=6000`, `CLASSIFIER_TRAIN_CHUNKS_PER_DOCUMENT=6`, and `CLASSIFIER_QUERY_CHUNKS_PER_DOCUMENT=3`.
 - OpenAI requests retry rate-limit and transient errors automatically. Use `OPENAI_MAX_RETRIES=8` to tune retry attempts.
