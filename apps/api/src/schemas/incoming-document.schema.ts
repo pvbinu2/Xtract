@@ -135,7 +135,7 @@ export class ExtractedValue {
   reviewCandidates?: Array<{
     value: unknown;
     confidence?: number;
-    evidence: { start: number; end: number; quote: string };
+    evidence: { start: number; end: number; quote: string } | null;
   }>;
 }
 

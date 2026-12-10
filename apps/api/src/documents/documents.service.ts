@@ -843,7 +843,7 @@ export class DocumentsService {
     user: AuthenticatedUser,
   ): Promise<any> {
     if (extractedData.some((field) => field.needsReview)) {
-      throw new BadRequestException('Resolve conflicting extracted values before validating the document.');
+      throw new BadRequestException('Resolve extracted values requiring review before validating the document.');
     }
     const updated = await this.documentModel.findById(id);
     if (!updated) throw new NotFoundException('Document not found');

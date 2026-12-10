@@ -135,13 +135,40 @@ test('groups scalar fields and extracts each table field in a separate retrieved
   assert.equal(result.values[3].value, 'B');
 });
 
-test('rejects fabricated evidence and closes the index', async () => {
+test('marks inline scalar values with fabricated evidence for review and closes the index', async () => {
   const index = fakeIndex([0]);
-  await assert.rejects(extractChunkedDocument({
+  const result = await extractChunkedDocument({
     text: 'Invoice A1', fields: [field], createIndex: index.create,
     extractChunk: async () => ({ values: [{ key: field.key, value: 'B2', evidence: 'B2' }], metrics }),
-  }), /not found/);
+  });
+  assert.equal(result.values[0].value, 'B2');
+  assert.equal(result.values[0].needsReview, true);
+  assert.deepEqual(result.values[0].sourceEvidence, [null]);
   assert.equal(index.wasClosed(), true);
+});
+
+test('prefers an evidenced duplicate scalar and retains unevidenced conflicting candidates', async () => {
+  const text = `${'x'.repeat(3996)} A1\nA1 B2`;
+  const result = await extractChunkedDocument({
+    text, fields: [field], createIndex: fakeIndex([0, 1]).create,
+    extractChunk: async (_, chunk) => ({
+      values: [{ key: field.key, value: chunk.index === 0 ? 'A1' : 'B2', evidence: chunk.index === 0 ? 'missing' : 'B2' }],
+      metrics,
+    }),
+  });
+  assert.equal(result.values[0].needsReview, true);
+  assert.equal(result.values[0].reviewCandidates[0].evidence, null);
+  assert.equal(result.values[0].reviewCandidates[1].evidence.quote, 'B2');
+
+  const duplicate = await extractChunkedDocument({
+    text, fields: [field], createIndex: fakeIndex([0, 1]).create,
+    extractChunk: async (_, chunk) => ({
+      values: [{ key: field.key, value: 'A1', evidence: chunk.index === 0 ? 'missing' : 'A1' }],
+      metrics,
+    }),
+  });
+  assert.equal(duplicate.values[0].needsReview, undefined);
+  assert.equal(duplicate.values[0].sourceEvidence[0].quote, 'A1');
 });
 
 test('reports both extraction and index cleanup failures', async () => {
@@ -439,14 +466,60 @@ test('two-pass mode extracts without evidence and then locates scalar and row ev
   assert.equal(result.metrics.totalTokens, 8);
 });
 
-test('two-pass mode fails when the evidence quote is not in the chunk', async () => {
-  await assert.rejects(extractChunkedDocument({
+test('two-pass mode retries invalid scalar evidence and accounts for both requests', async () => {
+  const calls = [];
+  const result = await extractChunkedDocument({
     text: 'Invoice number: A12',
     fields: [field],
     createIndex: fakeIndex([0]).create,
     extractChunk: async () => ({ values: [{ key: field.key, value: 'A12', confidence: 0.9 }], metrics }),
-    extractEvidence: async (chunk, items) => ({ evidence: [{ id: items[0].id, quote: 'made up' }], metrics }),
-  }), /not found in the document chunk/);
+    extractEvidence: async (chunk, items, correction) => {
+      calls.push(correction);
+      return { evidence: [{ id: items[0].id, quote: correction ? chunk.text : 'made up' }], metrics };
+    },
+  });
+  assert.deepEqual(calls, [false, true]);
+  assert.equal(result.values[0].sourceEvidence[0].quote, 'Invoice number: A12');
+  assert.equal(result.values[0].needsReview, undefined);
+  assert.equal(result.metrics.totalTokens, 6);
+});
+
+test('two-pass mode marks unresolved scalar evidence for review without fabricating a quote', async () => {
+  const logs = [];
+  let calls = 0;
+  const result = await extractChunkedDocument({
+    text: 'Invoice number: A12',
+    fields: [field],
+    createIndex: fakeIndex([0]).create,
+    log: (message) => logs.push(message),
+    extractChunk: async () => ({ values: [{ key: field.key, value: 'A12' }], metrics }),
+    extractEvidence: async () => { calls += 1; return { evidence: [], metrics }; },
+  });
+  assert.equal(calls, 2);
+  assert.equal(result.values[0].value, 'A12');
+  assert.equal(result.values[0].needsReview, true);
+  assert.deepEqual(result.values[0].sourceEvidence, [null]);
+  assert.ok(logs.some((message) => message.includes('requires review')));
+  assert.ok(logs.every((message) => !message.includes('A12')));
+});
+
+test('inline table evidence failures retain rows and flag unverified ordering', async () => {
+  const result = await extractChunkedDocument({
+    text: 'Pen\nInk',
+    fields: [{ key: 'items', label: 'Items', type: 'table' }],
+    createIndex: fakeIndex([0]).create,
+    extractChunk: async () => ({
+      value: [{ value: { name: 'Pen' }, evidence: 'missing' }, { value: { name: 'Ink' }, evidence: 'Ink' }],
+      metrics,
+    }),
+  });
+  assert.deepEqual(result.values[0].value, [{ name: 'Pen' }, { name: 'Ink' }]);
+  assert.deepEqual(result.values[0].sourceEvidence, [null, null]);
+  assert.deepEqual(result.values[0].tableAudit.issues, [
+    { code: 'evidence_unavailable', rowIndex: 0 },
+    { code: 'evidence_unavailable', rowIndex: 1 },
+    { code: 'audit_unavailable' },
+  ]);
 });
 
 test('audits table rows and columns without changing extracted values', async () => {

@@ -627,12 +627,13 @@ async function extractChunkScalars(document, documentType, fields, chunk, aiOpti
   return { values: result.values, metrics };
 }
 
-async function extractChunkEvidence(document, chunk, items, aiOptions) {
+async function extractChunkEvidence(document, chunk, items, aiOptions, correction = false) {
   const prompt = [
     'Find the exact source evidence for values that were already extracted from the target chunk.',
     'Return JSON only. For each item, return an exact, contiguous quote copied from the target chunk that supports it, not a paraphrase.',
     'For items of type "row", the quote must cover the table row containing the values, and quotes for rows with the same key must follow document order. For type "scalar", quote the shortest text containing the value and its label.',
     'Return this shape: {"evidence":[{"id":"item id","quote":"exact source quote"}]}. Return every item id exactly once.',
+    ...(correction ? ['The previous quotes were missing or not exact substrings of the target chunk. Copy the evidence exactly from the target chunk; do not reconstruct or paraphrase it.'] : []),
     `Items: ${JSON.stringify(items)}`,
     `Target chunk:\n${chunk.text}`,
   ].join('\n');
@@ -755,7 +756,7 @@ async function extractChunkedValues(document, documentType, documentText, textMo
         textMode === 'markdown' ? 'Docling markdown' : 'locally extracted OCR/text', twoPass,
       ),
     ...(twoPass ? {
-      extractEvidence: (chunk, items) => extractChunkEvidence(document, chunk, items, requestOptions),
+      extractEvidence: (chunk, items, correction) => extractChunkEvidence(document, chunk, items, requestOptions, correction),
       auditTable: (field, chunk) => auditChunkTable(document, documentType, field, chunk, requestOptions),
     } : {}),
     extractTableContext: (field, columns, chunk) =>

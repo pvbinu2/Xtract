@@ -8391,10 +8391,10 @@ function ValidationScreen({
                   </div>
                   {item.needsReview && (
                     <div className="warning-text conflicting-values">
-                      <strong>Conflicting values: select one or edit this field.</strong>
+                      <strong>{item.reviewCandidates?.length ? 'Conflicting values: select one or edit this field.' : 'Source evidence is unavailable: check and edit this field.'}</strong>
                       {item.reviewCandidates?.map((candidate, candidateIndex) => (
                         <div className="conflicting-value" key={candidateIndex}>
-                          <span><strong>{coerceValue(candidate.value)}</strong> — {candidate.evidence.quote}</span>
+                          <span><strong>{coerceValue(candidate.value)}</strong> — {candidate.evidence?.quote ?? 'Source evidence unavailable'}</span>
                           {!isLocked && (
                             <button
                               className="secondary-button compact"

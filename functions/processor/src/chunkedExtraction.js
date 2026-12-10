@@ -9,10 +9,22 @@ function addMetrics(total, next) {
 }
 
 function evidenceFor(chunk, quote, from = 0) {
-  if (typeof quote !== 'string' || !quote.trim()) throw new Error('Extracted value is missing source evidence.');
+  if (typeof quote !== 'string' || !quote.trim()) throw new EvidenceValidationError('Extracted value is missing source evidence.');
   const offset = chunk.text.indexOf(quote, from);
-  if (offset < 0) throw new Error('Extracted source evidence was not found in the document chunk.');
+  if (offset < 0) throw new EvidenceValidationError('Extracted source evidence was not found in the document chunk.');
   return { start: chunk.start + offset, end: chunk.start + offset + quote.length, quote };
+}
+
+class EvidenceValidationError extends Error {}
+
+function scalarEvidence(chunk, quote, log, key) {
+  try {
+    return evidenceFor(chunk, quote);
+  } catch (error) {
+    if (!(error instanceof EvidenceValidationError)) throw error;
+    log(`Invalid scalar evidence for ${key}, chunk ${chunk.index + 1}; value requires review.`);
+    return null;
+  }
 }
 
 function hasValue(value) {
@@ -88,8 +100,8 @@ async function attachEvidence({ scalars, tables, extractEvidence, evidenceSliceS
   log(`Extracting evidence (chunks=${list.length}).`);
   const runTask = async (task) => {
     const { chunk } = task;
-    const request = async (items, strict = false) => {
-      const result = await extractEvidence(chunk, items);
+    const request = async (items, strict = false, correction = false) => {
+      const result = await extractEvidence(chunk, items, correction);
       addMetrics(metrics, result.metrics);
       const quotes = new Map();
       for (const entry of Array.isArray(result.evidence) ? result.evidence : []) {
@@ -102,10 +114,22 @@ async function attachEvidence({ scalars, tables, extractEvidence, evidenceSliceS
       return quotes;
     };
     if (task.scalars.length) {
-      const quotes = await request(task.scalars.map(({ field, candidate }, i) => ({
+      const items = task.scalars.map(({ field, candidate }, i) => ({
         id: `s${i}`, type: 'scalar', key: field.key, value: candidate.value,
-      })));
-      task.scalars.forEach(({ candidate }, i) => { candidate.evidence = evidenceFor(chunk, quotes.get(`s${i}`)); });
+      }));
+      const quotes = await request(items);
+      const invalid = items.filter((item) => {
+        const quote = quotes.get(item.id);
+        return typeof quote !== 'string' || !quote.trim() || !chunk.text.includes(quote);
+      });
+      if (invalid.length) {
+        log(`Retrying invalid scalar evidence for ${invalid.length} field(s), chunk ${chunk.index + 1}.`);
+        const corrected = await request(invalid, false, true);
+        for (const item of invalid) quotes.set(item.id, corrected.get(item.id));
+      }
+      task.scalars.forEach(({ candidate, field }, i) => {
+        candidate.evidence = scalarEvidence(chunk, quotes.get(`s${i}`), log, field.key);
+      });
     }
     for (const [key, rows] of task.rows) {
       let from = 0;
@@ -331,7 +355,7 @@ async function extractChunkedDocument({ text, fields, indexOptions, extractChunk
             scalarCandidates.get(extracted.key).push({
               value: extracted.value,
               chunk,
-              evidence: extractEvidence ? undefined : evidenceFor(chunk, extracted.evidence),
+              evidence: extractEvidence ? undefined : scalarEvidence(chunk, extracted.evidence, log, extracted.key),
               confidence: extracted.confidence,
             });
           }
@@ -380,6 +404,7 @@ async function extractChunkedDocument({ text, fields, indexOptions, extractChunk
         chunks[chunk.index - 1], chunk, chunks[chunk.index + 1],
       ]).filter(Boolean))].sort((a, b) => a.index - b.index);
       tableSelected.set(field.key, selected);
+      const inlineEvidenceIssues = [];
       log(`Processing table field ${fieldIndex + 1}/${tableFields.length} (selectedChunks=${selected.length}).`);
       for (let offset = 0; offset < selected.length; offset += batchSize) {
         const batch = selected.slice(offset, offset + batchSize);
@@ -394,14 +419,24 @@ async function extractChunkedDocument({ text, fields, indexOptions, extractChunk
           addMetrics(metrics, result.value.metrics);
           if (!Array.isArray(value)) throw new Error(`Invalid table extraction result for ${field.key}.`);
           let nextEvidenceOffset = 0;
+          let orderingUnknown = false;
           for (const row of value) {
             if (!row || typeof row.value !== 'object' || Array.isArray(row.value) || row.value === null) {
               throw new Error(`Invalid table row for ${field.key}.`);
             }
             let evidence;
             if (!extractEvidence) {
-              evidence = evidenceFor(batch[index], row.evidence, nextEvidenceOffset);
-              nextEvidenceOffset = evidence.end - batch[index].start;
+              try {
+                if (orderingUnknown) throw new EvidenceValidationError('Previous table evidence was invalid.');
+                evidence = evidenceFor(batch[index], row.evidence, nextEvidenceOffset);
+                nextEvidenceOffset = evidence.end - batch[index].start;
+              } catch (error) {
+                if (!(error instanceof EvidenceValidationError)) throw error;
+                orderingUnknown = true;
+                evidence = null;
+                inlineEvidenceIssues.push({ code: 'evidence_unavailable', rowIndex: tableCandidates.get(field.key).length });
+                log(`Invalid table evidence for ${field.key}, chunk ${batch[index].index + 1}; value retained.`);
+              }
             }
             tableCandidates.get(field.key).push({ value: row.value, evidence, chunk: batch[index] });
           }
@@ -409,7 +444,7 @@ async function extractChunkedDocument({ text, fields, indexOptions, extractChunk
       }
       const candidates = extractEvidence
         ? tableCandidates.get(field.key)
-        : tableCandidates.get(field.key).sort((a, b) => a.evidence.start - b.evidence.start);
+        : tableCandidates.get(field.key);
       const rows = candidates.map((candidate) => candidate.value);
       const columns = (field.columns || []).filter((column) => rows.some((row) => !hasValue(row[column.key])));
       const contextEvidence = [];
@@ -450,9 +485,10 @@ async function extractChunkedDocument({ text, fields, indexOptions, extractChunk
       values.push({
         ...base,
         value: rows,
-        ...(extractEvidence ? { tableAudit: {
+        ...(extractEvidence || inlineEvidenceIssues.length ? { tableAudit: {
           scope: 'selected_chunks', selectedChunks: selected.length, totalChunks: chunks.length,
-          auditedChunks: 0, identifiedRows: 0, extractedRows: rows.length, configuredColumns: (field.columns || []).length, issues: [],
+          auditedChunks: 0, identifiedRows: 0, extractedRows: rows.length, configuredColumns: (field.columns || []).length,
+          issues: extractEvidence ? [] : [...inlineEvidenceIssues, { code: 'audit_unavailable' }],
         } } : {}),
         ...(extractEvidence ? {} : { sourceEvidence: candidates.map((candidate) => candidate.evidence) }),
         ...(contextEvidence.length ? { contextEvidence } : {}),
@@ -463,7 +499,7 @@ async function extractChunkedDocument({ text, fields, indexOptions, extractChunk
       const unique = new Map();
       for (const candidate of scalarCandidates.get(field.key)) {
         const key = JSON.stringify(candidate.value);
-        if (!unique.has(key)) unique.set(key, candidate);
+        if (!unique.has(key) || (!extractEvidence && !unique.get(key).evidence && candidate.evidence)) unique.set(key, candidate);
       }
       return [field.key, unique];
     }));
@@ -487,7 +523,10 @@ async function extractChunkedDocument({ text, fields, indexOptions, extractChunk
       }
       if (unique.size === 1) {
         const candidate = unique.values().next().value;
-        return { ...base, value: candidate.value, confidence: candidate.confidence, sourceEvidence: [candidate.evidence] };
+        return {
+          ...base, value: candidate.value, confidence: candidate.confidence,
+          sourceEvidence: [candidate.evidence], ...(!candidate.evidence ? { needsReview: true } : {}),
+        };
       }
       return { ...base, value: '', confidence: 0 };
     });
