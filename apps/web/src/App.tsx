@@ -73,7 +73,7 @@ import {
 import { api, authToken, SESSION_EXPIRED_EVENT, AppConfigPayload, clearAuthToken, HealthCheckResult, ReprocessDocumentPayload, saveAuthToken, WorkbookMetadata, WorkbookSheet } from './api';
 import { createDocumentRealtimeConnection } from './document-realtime';
 import { selectReviewCandidate } from './conflict-resolution';
-import { spreadsheetAxis } from './spreadsheet-layout';
+import { spreadsheetAxis, spreadsheetCenteredScroll } from './spreadsheet-layout';
 import { AuthUser, BusinessReviewSummary, DemoRequest, DisplayCurrency, DocumentType, ExtractedValue, ExtractionField, FieldType, IncomingDocument, PagedResult, ReasoningEffort, SubscriptionSummary, TableColumn, UserRole } from './types';
 import { isUnlocatedTableCell, removeTableCellLocation, removeTableRowLocations } from './table-cell-locations';
 
@@ -7634,6 +7634,7 @@ function ValidationScreen({
   const [newEntityLabel, setNewEntityLabel] = useState('');
   const [addingEntity, setAddingEntity] = useState(false);
   const [activeFieldKey, setActiveFieldKey] = useState<string | null>(null);
+  const [spreadsheetNavigationRequest, setSpreadsheetNavigationRequest] = useState(0);
   const [showClassificationJustification, setShowClassificationJustification] = useState(false);
   const [showDocumentFlow, setShowDocumentFlow] = useState(false);
   const [showReclassifyDialog, setShowReclassifyDialog] = useState(false);
@@ -8059,6 +8060,7 @@ function ValidationScreen({
           <SpreadsheetViewer
             documentId={document._id}
             navigation={backButton}
+            navigationRequest={spreadsheetNavigationRequest}
             activeReferences={tableEditIndex !== null && values[tableEditIndex]?.key === activeFieldKey
               ? tableSelectionTarget
                 ? tableEditCellLocations.find((item) => item.rowIndex === tableSelectionTarget.rowIndex && item.columnKey === tableSelectionTarget.column)?.cellReferences || []
@@ -8275,7 +8277,7 @@ function ValidationScreen({
                   style={wrapperStyle}
                 >
                   <div className="field-label">
-                    <button className="value-link" onClick={() => { setActiveFieldKey(item.key); setSelectedTableCell(null); }}>
+                    <button className="value-link" onClick={() => { setActiveFieldKey(item.key); setSelectedTableCell(null); setSpreadsheetNavigationRequest((request) => request + 1); }}>
                       {item.label}
                     </button>
                     {(badge || isInstanceEntity) && (
@@ -8365,6 +8367,7 @@ function ValidationScreen({
                       onSelectCell={(rowIndex, column) => {
                         setActiveFieldKey(item.key);
                         setSelectedTableCell({ fieldKey: item.key, rowIndex, column });
+                        setSpreadsheetNavigationRequest((request) => request + 1);
                       }} />
                   )}
                 </div>
@@ -8375,7 +8378,7 @@ function ValidationScreen({
                   style={wrapperStyle}
                 >
                   <div className="field-label">
-                    <button className="value-link" type="button" onClick={() => setActiveFieldKey(item.key)}>
+                    <button className="value-link" type="button" onClick={() => { setActiveFieldKey(item.key); setSelectedTableCell(null); setSpreadsheetNavigationRequest((request) => request + 1); }}>
                       {item.label}
                     </button>
                     {(badge || isInstanceEntity) && (
@@ -8417,6 +8420,13 @@ function ValidationScreen({
                       readOnly={!isEditingValue}
                       disabled={isLocked}
                       autoFocus={isEditingValue}
+                      onClick={() => {
+                        if (!isEditingValue && (document.processingMode === 'spreadsheet' || document.workbookArtifactBlobName)) {
+                          setActiveFieldKey(item.key);
+                          setSelectedTableCell(null);
+                          setSpreadsheetNavigationRequest((request) => request + 1);
+                        }
+                      }}
                       onChange={(event) => setEditingValueDraft(event.target.value)}
                       onKeyDown={(event) => {
                         if (!isEditingValue) return;
@@ -8690,9 +8700,10 @@ function spreadsheetCellCoordinates(address: string) {
   return { row: Number(match[2]) - 1, column };
 }
 
-function SpreadsheetViewer({ documentId, navigation, activeReferences, selectionMode, selectionTarget, onReplaceSelection, onAppendSelection, onNotify }: {
+function SpreadsheetViewer({ documentId, navigation, navigationRequest, activeReferences, selectionMode, selectionTarget, onReplaceSelection, onAppendSelection, onNotify }: {
   documentId: string;
   navigation?: ReactNode;
+  navigationRequest?: number;
   activeReferences: NonNullable<ExtractedValue['cellReferences']>;
   selectionMode: boolean;
   selectionTarget?: string;
@@ -8708,6 +8719,8 @@ function SpreadsheetViewer({ documentId, navigation, activeReferences, selection
   const [selection, setSelection] = useState<{ startRow: number; startColumn: number; endRow: number; endColumn: number } | null>(null);
   const [selecting, setSelecting] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const lastNavigationRequest = useRef(navigationRequest);
+  const pendingNavigation = useRef<{ documentId: string; reference: NonNullable<ExtractedValue['cellReferences']>[number] } | null>(null);
   const resizeRef = useRef<{ axis: 'rows' | 'columns'; index: number; start: number; size: number; pointerId: number } | null>(null);
   const rowHeight = 32;
   const columnWidth = 140;
@@ -8761,6 +8774,40 @@ function SpreadsheetViewer({ documentId, navigation, activeReferences, selection
   const sizes = sheetSizes[sheetIndex];
   const rowAxis = useMemo(() => spreadsheetAxis(sheet?.rowCount ?? 0, rowHeight, sizes?.rows ?? {}), [sheet, sizes]);
   const columnAxis = useMemo(() => spreadsheetAxis(sheet?.columnCount ?? 0, columnWidth, sizes?.columns ?? {}), [sheet, sizes]);
+  useEffect(() => {
+    if (lastNavigationRequest.current !== navigationRequest) {
+      lastNavigationRequest.current = navigationRequest;
+      pendingNavigation.current = activeReferences[0] ? { documentId, reference: activeReferences[0] } : null;
+    }
+    const pending = pendingNavigation.current;
+    if (!pending) return;
+    if (pending.documentId !== documentId) {
+      pendingNavigation.current = null;
+      return;
+    }
+    if (!metadata) return;
+    if (!metadata.sheets.some((candidate) => candidate.index === pending.reference.sheetIndex)) {
+      pendingNavigation.current = null;
+      return;
+    }
+    if (sheetIndex !== pending.reference.sheetIndex) {
+      setSheetIndex(pending.reference.sheetIndex);
+      return;
+    }
+    if (!sheet || sheet.index !== sheetIndex) return;
+    const element = scrollRef.current;
+    const start = spreadsheetCellCoordinates(pending.reference.startCell);
+    const end = spreadsheetCellCoordinates(pending.reference.endCell);
+    if (!element || !start || !end) {
+      pendingNavigation.current = null;
+      return;
+    }
+    const position = spreadsheetCenteredScroll(start, end, sheet.rowCount, sheet.columnCount, rowAxis, columnAxis, {
+      width: element.clientWidth, height: element.clientHeight,
+    });
+    pendingNavigation.current = null;
+    if (position) element.scrollTo({ ...position, behavior: 'smooth' });
+  }, [navigationRequest, activeReferences, documentId, metadata, sheetIndex, sheet, rowAxis, columnAxis]);
   const resize = (axis: 'rows' | 'columns', index: number, size: number) => {
     const minimum = axis === 'rows' ? 24 : 48;
     const nextSize = Math.max(minimum, Math.min(2000, Math.round(size)));
