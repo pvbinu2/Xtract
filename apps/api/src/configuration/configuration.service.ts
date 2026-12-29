@@ -46,6 +46,7 @@ export class ConfigurationService {
       chunkedExtractionEnabled: false,
       chunkedExtractionThreshold: 24000,
       chunkedExtractionBatchSize: 2,
+      chunkedExtractionTwoPassEvidence: true,
       chunkedExtractionIndex: 'memory',
       documentIngestionTrigger: 'event-grid',
       ingestionFileTypes: DEFAULT_INGESTION_FILE_TYPES,
@@ -92,6 +93,7 @@ export class ConfigurationService {
         ? config.chunkedExtractionThreshold : defaults.chunkedExtractionThreshold,
       chunkedExtractionBatchSize: Number.isInteger(config?.chunkedExtractionBatchSize) && config.chunkedExtractionBatchSize >= 1 && config.chunkedExtractionBatchSize <= 16
         ? config.chunkedExtractionBatchSize : defaults.chunkedExtractionBatchSize,
+      chunkedExtractionTwoPassEvidence: config?.chunkedExtractionTwoPassEvidence !== false,
       chunkedExtractionIndex: config?.chunkedExtractionIndex === 'qdrant' ? 'qdrant' : 'memory',
       documentIngestionTrigger: config?.documentIngestionTrigger === 'blob' ? 'blob' : 'event-grid',
       ingestionFileTypes: normalizeIngestionFileTypes(config?.ingestionFileTypes),
@@ -200,6 +202,7 @@ export class ConfigurationService {
     chunkedExtractionEnabled?: boolean;
     chunkedExtractionThreshold?: number;
     chunkedExtractionBatchSize?: number;
+    chunkedExtractionTwoPassEvidence?: boolean;
     chunkedExtractionIndex?: 'memory' | 'qdrant';
     documentIngestionTrigger?: 'event-grid' | 'blob';
     ingestionFileTypes?: IngestionFileType[];
@@ -346,6 +349,7 @@ export class ConfigurationService {
           chunkedExtractionEnabled: config.chunkedExtractionEnabled === true,
           chunkedExtractionThreshold: config.chunkedExtractionThreshold ?? 24000,
           chunkedExtractionBatchSize: config.chunkedExtractionBatchSize ?? existing?.chunkedExtractionBatchSize ?? 2,
+          chunkedExtractionTwoPassEvidence: config.chunkedExtractionTwoPassEvidence ?? existing?.chunkedExtractionTwoPassEvidence ?? true,
           chunkedExtractionIndex: config.chunkedExtractionIndex ?? 'memory',
           documentIngestionTrigger,
           ingestionFileTypes,

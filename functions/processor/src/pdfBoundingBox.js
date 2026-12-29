@@ -1,4 +1,5 @@
 const path = require('path');
+const { spatialCellLocations } = require('./tableCellLocations');
 let pdfjsPromise;
 
 async function loadPdfJs() {
@@ -130,11 +131,20 @@ async function attachBoundingBoxes(filePath, extractedData, spatialItems = []) {
   }
 
   return extractedData.map((field) => {
+    const cellLocations = field.type === 'table'
+      ? spatialCellLocations(field, spatialItems.length ? spatialItems : pdfItems, spatialItems.length ? pdfItems : [])
+      : undefined;
+    if (cellLocations) field = { ...field, cellLocations };
     const fieldValues = scalarValues(field.value);
-    const spatialBoxes = fieldValues.flatMap((value) => {
+    const locateValues = (values) => values.flatMap((value) => {
       const suppliedMatch = findSpatialMatch(value, spatialItems);
       return suppliedMatch.length ? suppliedMatch : findSpatialMatch(value, pdfItems);
     });
+    const evidenceValues = field.type === 'table'
+      ? []
+      : (field.sourceEvidence || []).map((evidence) => evidence?.quote).filter(Boolean);
+    const evidenceBoxes = locateValues(evidenceValues);
+    const spatialBoxes = evidenceBoxes.length ? evidenceBoxes : locateValues(fieldValues);
     if (spatialBoxes.length) {
       const uniqueBoxes = spatialBoxes.filter((box, index, boxes) => boxes.findIndex((candidate) => (
         candidate.page === box.page && candidate.x === box.x && candidate.y === box.y &&

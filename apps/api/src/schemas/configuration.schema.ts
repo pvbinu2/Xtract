@@ -82,6 +82,9 @@ export class Configuration {
   @Prop({ default: 2, min: 1, max: 16 })
   chunkedExtractionBatchSize!: number;
 
+  @Prop({ default: true })
+  chunkedExtractionTwoPassEvidence!: boolean;
+
   @Prop({ default: 'memory', enum: ['memory', 'qdrant'] })
   chunkedExtractionIndex!: 'memory' | 'qdrant';
 

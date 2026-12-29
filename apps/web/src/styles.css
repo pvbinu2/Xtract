@@ -27,6 +27,7 @@
   --toast-bg: #e0f2fe;
   --toast-text: #075985;
   --highlight: #f59e0b;
+  --unlocated-cell-text: #92400e;
   --input-bg: #fff;
   --input-text: #17202a;
   --link: #0f766e;
@@ -57,6 +58,7 @@ html[data-theme='dark'] {
   --toast-bg: #0f172a;
   --toast-text: #bfdbfe;
   --highlight: #f59e0b;
+  --unlocated-cell-text: #fbbf24;
   --input-bg: #0f172a;
   --input-text: #e2e8f0;
   --link: #38bdf8;
@@ -8754,6 +8756,16 @@ html[data-theme='dark'] .spreadsheet-cell.active {
   color: var(--text);
   max-width: 220px;
   white-space: pre-wrap;
+}
+
+.table-scroll td.unlocated-table-cell,
+.table-scroll td.unlocated-table-cell .value-link,
+.editable-table td.unlocated-table-cell input {
+  color: var(--unlocated-cell-text);
+}
+
+.table-location-legend {
+  color: var(--unlocated-cell-text);
 }
 
 .inline-table-editor {

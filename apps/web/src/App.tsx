@@ -73,8 +73,9 @@ import {
 import { api, authToken, SESSION_EXPIRED_EVENT, AppConfigPayload, clearAuthToken, HealthCheckResult, ReprocessDocumentPayload, saveAuthToken, WorkbookMetadata, WorkbookSheet } from './api';
 import { createDocumentRealtimeConnection } from './document-realtime';
 import { selectReviewCandidate } from './conflict-resolution';
-import { spreadsheetAxis } from './spreadsheet-layout';
+import { spreadsheetAxis, spreadsheetCenteredScroll } from './spreadsheet-layout';
 import { AuthUser, BusinessReviewSummary, DemoRequest, DisplayCurrency, DocumentType, ExtractedValue, ExtractionField, FieldType, IncomingDocument, PagedResult, ReasoningEffort, SubscriptionSummary, TableColumn, UserRole } from './types';
+import { isUnlocatedTableCell, removeTableCellLocation, removeTableRowLocations } from './table-cell-locations';
 
 GlobalWorkerOptions.workerSrc = new URL('pdfjs-dist/legacy/build/pdf.worker.mjs', import.meta.url).toString();
 
@@ -685,6 +686,7 @@ function OperationsApp() {
     chunkedExtractionEnabled: false,
     chunkedExtractionThreshold: 24000,
     chunkedExtractionBatchSize: 2,
+    chunkedExtractionTwoPassEvidence: true,
     chunkedExtractionIndex: 'memory',
     documentIngestionTrigger: 'event-grid',
     ingestionFileTypes: [],
@@ -749,6 +751,7 @@ function OperationsApp() {
         chunkedExtractionEnabled: saved.chunkedExtractionEnabled === true,
         chunkedExtractionThreshold: Math.min(10000000, Math.max(1000, Number(saved.chunkedExtractionThreshold) || 24000)),
         chunkedExtractionBatchSize: Math.min(16, Math.max(1, Number(saved.chunkedExtractionBatchSize) || 2)),
+        chunkedExtractionTwoPassEvidence: saved.chunkedExtractionTwoPassEvidence !== false,
         chunkedExtractionIndex: saved.chunkedExtractionIndex === 'qdrant' ? 'qdrant' : 'memory',
         documentIngestionTrigger: saved.documentIngestionTrigger === 'blob' ? 'blob' : 'event-grid',
         ingestionFileTypes: saved.ingestionFileTypes || [],
@@ -815,6 +818,7 @@ function OperationsApp() {
             chunkedExtractionEnabled: parsed.chunkedExtractionEnabled === true,
             chunkedExtractionThreshold: Math.min(10000000, Math.max(1000, Number(parsed.chunkedExtractionThreshold) || 24000)),
             chunkedExtractionBatchSize: Math.min(16, Math.max(1, Number(parsed.chunkedExtractionBatchSize) || 2)),
+            chunkedExtractionTwoPassEvidence: parsed.chunkedExtractionTwoPassEvidence !== false,
             chunkedExtractionIndex: parsed.chunkedExtractionIndex === 'qdrant' ? 'qdrant' : 'memory',
             documentIngestionTrigger: parsed.documentIngestionTrigger === 'blob' ? 'blob' : 'event-grid',
             ingestionFileTypes: parsed.ingestionFileTypes || [],
@@ -3633,6 +3637,7 @@ const pendingConfigurationFields: Array<{
   { key: 'chunkedExtractionEnabled', label: 'Chunked extraction' },
   { key: 'chunkedExtractionThreshold', label: 'Chunked extraction threshold' },
   { key: 'chunkedExtractionBatchSize', label: 'Chunk extraction batch size' },
+  { key: 'chunkedExtractionTwoPassEvidence', label: 'Two-pass evidence extraction' },
   { key: 'chunkedExtractionIndex', label: 'Chunked extraction index' },
   { key: 'documentIngestionTrigger', label: 'Document ingestion trigger' },
   { key: 'documentTextMode', label: 'Document text mode' },
@@ -4332,6 +4337,17 @@ function ConfigurationScreen({
                         onChange={(event) => onConfigChange({ ...config, chunkedExtractionBatchSize: Number(event.target.value) })} />
                       <small>Maximum parallel chunk extractions per document. Set to 1 for sequential processing.</small>
                     </label>
+                    <label className="checkbox-row">
+                      <input
+                        type="checkbox"
+                        checked={config.chunkedExtractionTwoPassEvidence}
+                        onChange={(event) => onConfigChange({ ...config, chunkedExtractionTwoPassEvidence: event.target.checked })}
+                      />
+                      <span>
+                        Two-pass evidence extraction
+                        <small>Extract values first, then locate source evidence in a second pass. Faster for large templates and tables.</small>
+                      </span>
+                    </label>
                     <label className="document-processing-field">
                       Chunk vector index
                       <select value={config.chunkedExtractionIndex}
@@ -4975,6 +4991,7 @@ function DocumentTypeManagement({
   const [testRunning, setTestRunning] = useState(false);
   const [testError, setTestError] = useState('');
   const [testActiveFieldKey, setTestActiveFieldKey] = useState<string | null>(null);
+  const [testSelectedCell, setTestSelectedCell] = useState<{ fieldKey: string; rowIndex: number; column: string } | null>(null);
   const testDocumentRef = useRef<IncomingDocument | null>(null);
   const testFileInputRef = useRef<HTMLInputElement | null>(null);
   const [draggedFieldIndex, setDraggedFieldIndex] = useState<number | null>(null);
@@ -5005,6 +5022,7 @@ function DocumentTypeManagement({
     setTestDocument(null);
     setTestError('');
     setTestActiveFieldKey(null);
+    setTestSelectedCell(null);
     if (testFileInputRef.current) testFileInputRef.current.value = '';
   }
 
@@ -5031,6 +5049,7 @@ function DocumentTypeManagement({
     setTestRunning(false);
     setTestError('');
     setTestActiveFieldKey(null);
+    setTestSelectedCell(null);
   }, [activeType?._id]);
 
   useEffect(() => {
@@ -5112,6 +5131,7 @@ function DocumentTypeManagement({
     setTestRunning(true);
     setTestDocument(null);
     setTestActiveFieldKey(null);
+    setTestSelectedCell(null);
     setTestError('');
     try {
       const [uploadedDocument] = await api.uploadDocuments({
@@ -5152,7 +5172,10 @@ function DocumentTypeManagement({
   const testValues = testDocument ? normalizeExtractedDataToSchema(testDocument.extractedData, activeType) : [];
   const testPdfHighlights = testValues.flatMap((item, index) => {
     const hue = (index * 47 + 12) % 360;
-    return (item.boundingBoxes || []).map((box) => ({
+    const boxes = testSelectedCell?.fieldKey === item.key && testActiveFieldKey === item.key
+      ? item.cellLocations?.find((location) => location.rowIndex === testSelectedCell.rowIndex && location.columnKey === testSelectedCell.column)?.boundingBoxes || []
+      : item.boundingBoxes || [];
+    return boxes.map((box) => ({
       ...box,
       fieldKey: item.key,
       color: `hsl(${hue}, 88%, 47%)`,
@@ -5338,7 +5361,9 @@ function DocumentTypeManagement({
                           {testDocument.processingMode === 'spreadsheet' || Boolean(testDocument.workbookArtifactBlobName) ? (
                             <SpreadsheetViewer
                               documentId={testDocument._id}
-                              activeReferences={testValues.find((item) => item.key === testActiveFieldKey)?.cellReferences || []}
+                              activeReferences={testSelectedCell?.fieldKey === testActiveFieldKey
+                                ? testValues.find((item) => item.key === testActiveFieldKey)?.cellLocations?.find((location) => location.rowIndex === testSelectedCell.rowIndex && location.columnKey === testSelectedCell.column)?.cellReferences || []
+                                : testValues.find((item) => item.key === testActiveFieldKey)?.cellReferences || []}
                               selectionMode={false}
                               onReplaceSelection={() => undefined}
                               onAppendSelection={() => undefined}
@@ -5361,11 +5386,12 @@ function DocumentTypeManagement({
                             {testValues.map((item) => (
                               <div className={`test-extraction-field${item.key === testActiveFieldKey ? ' active' : ''}`} key={item.key}>
                                 <div className="field-label">
-                                  <button type="button" className="value-link" onClick={() => setTestActiveFieldKey(item.key)}>{item.label}</button>
+                                  <button type="button" className="value-link" onClick={() => { setTestActiveFieldKey(item.key); setTestSelectedCell(null); }}>{item.label}</button>
                               {confidenceBadge(item) && <em>{confidenceBadge(item)}</em>}
                             </div>
                             {item.type === 'table'
-                              ? <TableValuePreview item={item} canEdit={false} onEdit={() => undefined} />
+                              ? <TableValuePreview item={item} canEdit={false} onEdit={() => undefined}
+                                  onSelectCell={(rowIndex, column) => { setTestActiveFieldKey(item.key); setTestSelectedCell({ fieldKey: item.key, rowIndex, column }); }} />
                               : <div className="test-extraction-value">{hasExtractedValue(item) ? coerceValue(item.value) : <span>Not extracted</span>}</div>}
                           </div>
                         ))}
@@ -7594,7 +7620,10 @@ function ValidationScreen({
   const [tableEditRows, setTableEditRows] = useState<Record<string, unknown>[]>([]);
   const [tableEditBoundingBoxes, setTableEditBoundingBoxes] = useState<NonNullable<ExtractedValue['boundingBoxes']>>([]);
   const [tableEditCellReferences, setTableEditCellReferences] = useState<NonNullable<ExtractedValue['cellReferences']>>([]);
+  const [tableEditCellLocations, setTableEditCellLocations] = useState<NonNullable<ExtractedValue['cellLocations']>>([]);
+  const [tableLocationsChanged, setTableLocationsChanged] = useState(false);
   const [tableSelectionTarget, setTableSelectionTarget] = useState<{ rowIndex: number; column: string } | null>(null);
+  const [selectedTableCell, setSelectedTableCell] = useState<{ fieldKey: string; rowIndex: number; column: string } | null>(null);
   const [editingValueKey, setEditingValueKey] = useState<string | null>(null);
   const [editingValueDraft, setEditingValueDraft] = useState('');
   const [editingValueBoundingBoxes, setEditingValueBoundingBoxes] = useState<NonNullable<ExtractedValue['boundingBoxes']>>([]);
@@ -7605,6 +7634,7 @@ function ValidationScreen({
   const [newEntityLabel, setNewEntityLabel] = useState('');
   const [addingEntity, setAddingEntity] = useState(false);
   const [activeFieldKey, setActiveFieldKey] = useState<string | null>(null);
+  const [spreadsheetNavigationRequest, setSpreadsheetNavigationRequest] = useState(0);
   const [showClassificationJustification, setShowClassificationJustification] = useState(false);
   const [showDocumentFlow, setShowDocumentFlow] = useState(false);
   const [showReclassifyDialog, setShowReclassifyDialog] = useState(false);
@@ -7650,7 +7680,13 @@ function ValidationScreen({
   const pdfHighlights = useMemo(() => {
     return values.flatMap((item, index) => {
       const styles = fieldStyles[item.key];
-      const boundingBoxes = tableEditIndex === index ? tableEditBoundingBoxes : item.boundingBoxes || [];
+      const selected = tableEditIndex === index && tableSelectionTarget
+        ? tableSelectionTarget
+        : selectedTableCell?.fieldKey === item.key && activeFieldKey === item.key ? selectedTableCell : null;
+      const locations = tableEditIndex === index ? tableEditCellLocations : item.cellLocations || [];
+      const boundingBoxes = selected
+        ? locations.find((location) => location.rowIndex === selected.rowIndex && location.columnKey === selected.column)?.boundingBoxes || []
+        : tableEditIndex === index ? tableEditBoundingBoxes : item.boundingBoxes || [];
       return boundingBoxes.map((box) => ({
         ...box,
         fieldKey: item.key,
@@ -7658,17 +7694,20 @@ function ValidationScreen({
         activeFill: styles?.activeFill || 'rgba(59, 130, 246, 0.25)',
       }));
     });
-  }, [fieldStyles, tableEditBoundingBoxes, tableEditIndex, values]);
+  }, [activeFieldKey, fieldStyles, selectedTableCell, tableEditBoundingBoxes, tableEditCellLocations, tableEditIndex, tableSelectionTarget, values]);
 
   useEffect(() => {
     if (!documentId) return;
     let cancelled = false;
+    setSelectedTableCell(null);
     setDocument(null);
     setValues([]);
     setTableEditIndex(null);
     setTableEditRows([]);
     setTableEditBoundingBoxes([]);
     setTableEditCellReferences([]);
+    setTableEditCellLocations([]);
+    setTableLocationsChanged(false);
     setTableSelectionTarget(null);
     setActiveFieldKey(null);
     setEditingValueKey(null);
@@ -7731,6 +7770,9 @@ function ValidationScreen({
     setTableEditRows(asTableRows(item.value));
     setTableEditBoundingBoxes(item.boundingBoxes || []);
     setTableEditCellReferences(item.cellReferences || []);
+    setTableEditCellLocations(item.cellLocations || []);
+    setTableLocationsChanged(false);
+    setSelectedTableCell(null);
     setTableSelectionTarget(null);
     setCopyFromDocumentKey(null);
   }
@@ -7740,6 +7782,8 @@ function ValidationScreen({
     setTableEditRows([]);
     setTableEditBoundingBoxes([]);
     setTableEditCellReferences([]);
+    setTableEditCellLocations([]);
+    setTableLocationsChanged(false);
     setTableSelectionTarget(null);
     setCopyFromDocumentKey(null);
   }
@@ -7754,6 +7798,22 @@ function ValidationScreen({
             : text,
         }
       : row));
+  }
+
+  function updateTableCellLocation(location: Pick<NonNullable<ExtractedValue['cellLocations']>[number], 'boundingBoxes' | 'cellReferences'>, append: boolean) {
+    if (!tableSelectionTarget) return;
+    setTableLocationsChanged(true);
+    const { rowIndex, column } = tableSelectionTarget;
+    setTableEditCellLocations((current) => {
+      const previous = current.find((item) => item.rowIndex === rowIndex && item.columnKey === column);
+      const next = {
+        rowIndex,
+        columnKey: column,
+        ...(location.boundingBoxes ? { boundingBoxes: [...(append ? previous?.boundingBoxes || [] : []), ...location.boundingBoxes] } : {}),
+        ...(location.cellReferences ? { cellReferences: [...(append ? previous?.cellReferences || [] : []), ...location.cellReferences] } : {}),
+      };
+      return [...current.filter((item) => item.rowIndex !== rowIndex || item.columnKey !== column), next];
+    });
   }
 
   function cancelValueEdit() {
@@ -7823,10 +7883,12 @@ function ValidationScreen({
       ...next[index],
       value,
       confidence: 1,
-      boundingBoxes: tableEditBoundingBoxes,
-      cellReferences: tableEditCellReferences,
+      boundingBoxes: tableLocationsChanged ? tableEditCellLocations.flatMap((location) => location.boundingBoxes || []) : tableEditBoundingBoxes,
+      cellReferences: tableLocationsChanged ? tableEditCellLocations.flatMap((location) => location.cellReferences || []) : tableEditCellReferences,
+      cellLocations: tableEditCellLocations,
       sourceEvidence: [],
       contextEvidence: [],
+      tableAudit: undefined,
     };
     await persistExtractedData(next);
   }
@@ -7998,16 +8060,22 @@ function ValidationScreen({
           <SpreadsheetViewer
             documentId={document._id}
             navigation={backButton}
+            navigationRequest={spreadsheetNavigationRequest}
             activeReferences={tableEditIndex !== null && values[tableEditIndex]?.key === activeFieldKey
-              ? tableEditCellReferences
+              ? tableSelectionTarget
+                ? tableEditCellLocations.find((item) => item.rowIndex === tableSelectionTarget.rowIndex && item.columnKey === tableSelectionTarget.column)?.cellReferences || []
+                : tableEditCellReferences
               : editingValueKey === activeFieldKey
                 ? editingValueCellReferences
+                : selectedTableCell?.fieldKey === activeFieldKey
+                  ? values.find((item) => item.key === activeFieldKey)?.cellLocations?.find((item) => item.rowIndex === selectedTableCell.rowIndex && item.columnKey === selectedTableCell.column)?.cellReferences || []
                 : values.find((item) => item.key === activeFieldKey)?.cellReferences || []}
             selectionMode={copyFromDocumentKey !== null}
             selectionTarget={`${copyFromDocumentKey ?? ''}:${tableSelectionTarget?.rowIndex ?? ''}:${tableSelectionTarget?.column ?? ''}`}
             onReplaceSelection={({ text, reference }) => {
               if (tableSelectionTarget) {
                 updateSelectedTableCell(text, false);
+                updateTableCellLocation({ cellReferences: [reference] }, false);
                 setTableEditCellReferences((current) => [...current, reference].filter((item, index, references) =>
                   references.findIndex((candidate) => candidate.sheetIndex === item.sheetIndex && candidate.startCell === item.startCell && candidate.endCell === item.endCell) === index));
               } else {
@@ -8018,6 +8086,7 @@ function ValidationScreen({
             onAppendSelection={({ text, reference }) => {
               if (tableSelectionTarget) {
                 updateSelectedTableCell(text, true);
+                updateTableCellLocation({ cellReferences: [reference] }, true);
                 setTableEditCellReferences((current) => [...current, reference]);
               } else {
                 setEditingValueDraft((draft) => [draft.trim(), text].filter(Boolean).join(' '));
@@ -8036,6 +8105,7 @@ function ValidationScreen({
           onReplaceSelection={({ text, boundingBoxes }) => {
             if (tableSelectionTarget) {
               updateSelectedTableCell(text, false);
+              updateTableCellLocation({ boundingBoxes }, false);
               setTableEditBoundingBoxes((current) => [...current, ...boundingBoxes].filter((box, index, boxes) => (
                 boxes.findIndex((candidate) => candidate.page === box.page && candidate.x === box.x && candidate.y === box.y &&
                   candidate.width === box.width && candidate.height === box.height) === index
@@ -8046,7 +8116,10 @@ function ValidationScreen({
             }
           }}
           onAppendSelection={({ text, boundingBoxes }) => {
-            if (tableSelectionTarget) updateSelectedTableCell(text, true);
+            if (tableSelectionTarget) {
+              updateSelectedTableCell(text, true);
+              updateTableCellLocation({ boundingBoxes }, true);
+            }
             else setEditingValueDraft((draft) => [draft.trim(), text].filter(Boolean).join(' '));
             const updateBoxes = (current: NonNullable<ExtractedValue['boundingBoxes']>) => [...current, ...boundingBoxes].filter((box, index, boxes) => (
               boxes.findIndex((candidate) => candidate.page === box.page && candidate.x === box.x && candidate.y === box.y &&
@@ -8204,7 +8277,7 @@ function ValidationScreen({
                   style={wrapperStyle}
                 >
                   <div className="field-label">
-                    <button className="value-link" onClick={() => setActiveFieldKey(item.key)}>
+                    <button className="value-link" onClick={() => { setActiveFieldKey(item.key); setSelectedTableCell(null); setSpreadsheetNavigationRequest((request) => request + 1); }}>
                       {item.label}
                     </button>
                     {(badge || isInstanceEntity) && (
@@ -8218,13 +8291,51 @@ function ValidationScreen({
                       </span>
                     )}
                   </div>
+                  {item.tableAudit && tableEditIndex !== index && (
+                    <div className="warning-text">
+                      <span>Table audit: {item.tableAudit.extractedRows} extracted rows, {item.tableAudit.identifiedRows} source rows identified, {item.tableAudit.configuredColumns} configured columns. Audited {item.tableAudit.auditedChunks} of {item.tableAudit.selectedChunks} selected chunks ({item.tableAudit.totalChunks} document chunks total). Results are AI-assisted; completeness is not guaranteed.</span>
+                      {item.tableAudit.issues.length > 0 && (
+                        <ul>
+                          {item.tableAudit.issues.map((issue, issueIndex) => (
+                            <li key={issueIndex}>
+                              {({
+                                evidence_unavailable: 'Row evidence is missing or invalid',
+                                audit_unavailable: 'Table audit could not be completed',
+                                audit_indeterminate: 'Table audit is uncertain',
+                                possible_missing_row: 'A source row may be missing',
+                                row_unverified: 'Extracted row could not be verified',
+                                column_unverified: 'Column could not be verified',
+                                cell_mismatch: 'Cell differs from the source or could not be matched',
+                              } as Record<string, string>)[issue.code] || 'Table audit issue'}
+                              {issue.rowIndex !== undefined ? `, row ${issue.rowIndex + 1}` : ''}
+                              {issue.columnKey ? `, column ${issue.columnKey}` : ''}
+                              {issue.chunkIndex !== undefined ? `, chunk ${issue.chunkIndex + 1}` : ''}.
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                      {item.tableAudit && tableEditIndex === index && <small>Saving this table clears its previous audit.</small>}
+                    </div>
+                  )}
+                  <small className="table-location-legend">Amber text indicates a value has no source location.</small>
                   {tableEditIndex === index ? (
                     <InlineTableEditor
                       rows={tableEditRows}
+                      locations={tableEditCellLocations}
                       selectionTarget={tableSelectionTarget}
                       selectingFromDocument={copyFromDocumentKey === item.key}
                       saving={isSavingValue}
                       onRowsChange={setTableEditRows}
+                      onCellChange={(rowIndex, column) => {
+                        setTableLocationsChanged(true);
+                        setTableEditCellLocations((current) => removeTableCellLocation(current, rowIndex, column));
+                      }}
+                      onRemoveRow={(rowIndex) => {
+                        setTableLocationsChanged(true);
+                        setTableEditCellLocations((current) => removeTableRowLocations(current, rowIndex));
+                        setTableSelectionTarget(null);
+                        setCopyFromDocumentKey(null);
+                      }}
                       onSelectCell={(target) => {
                         if (!document.spatialTextArtifactBlobName && !document.workbookArtifactBlobName) {
                           onNotify('Selectable document content is unavailable. Reprocess this document to generate it.', 'info');
@@ -8252,7 +8363,12 @@ function ValidationScreen({
                       }}
                     />
                   ) : (
-                    <TableValuePreview item={item} canEdit={!isLocked && !savingValueKey} onEdit={() => startTableEdit(index, item)} />
+                    <TableValuePreview item={item} highlightUnlocated canEdit={!isLocked && !savingValueKey} onEdit={() => startTableEdit(index, item)}
+                      onSelectCell={(rowIndex, column) => {
+                        setActiveFieldKey(item.key);
+                        setSelectedTableCell({ fieldKey: item.key, rowIndex, column });
+                        setSpreadsheetNavigationRequest((request) => request + 1);
+                      }} />
                   )}
                 </div>
               ) : (
@@ -8262,7 +8378,7 @@ function ValidationScreen({
                   style={wrapperStyle}
                 >
                   <div className="field-label">
-                    <button className="value-link" type="button" onClick={() => setActiveFieldKey(item.key)}>
+                    <button className="value-link" type="button" onClick={() => { setActiveFieldKey(item.key); setSelectedTableCell(null); setSpreadsheetNavigationRequest((request) => request + 1); }}>
                       {item.label}
                     </button>
                     {(badge || isInstanceEntity) && (
@@ -8278,10 +8394,10 @@ function ValidationScreen({
                   </div>
                   {item.needsReview && (
                     <div className="warning-text conflicting-values">
-                      <strong>Conflicting values: select one or edit this field.</strong>
+                      <strong>{item.reviewCandidates?.length ? 'Conflicting values: select one or edit this field.' : 'Source evidence is unavailable: check and edit this field.'}</strong>
                       {item.reviewCandidates?.map((candidate, candidateIndex) => (
                         <div className="conflicting-value" key={candidateIndex}>
-                          <span><strong>{coerceValue(candidate.value)}</strong> — {candidate.evidence.quote}</span>
+                          <span><strong>{coerceValue(candidate.value)}</strong> — {candidate.evidence?.quote ?? 'Source evidence unavailable'}</span>
                           {!isLocked && (
                             <button
                               className="secondary-button compact"
@@ -8304,6 +8420,13 @@ function ValidationScreen({
                       readOnly={!isEditingValue}
                       disabled={isLocked}
                       autoFocus={isEditingValue}
+                      onClick={() => {
+                        if (!isEditingValue && (document.processingMode === 'spreadsheet' || document.workbookArtifactBlobName)) {
+                          setActiveFieldKey(item.key);
+                          setSelectedTableCell(null);
+                          setSpreadsheetNavigationRequest((request) => request + 1);
+                        }
+                      }}
                       onChange={(event) => setEditingValueDraft(event.target.value)}
                       onKeyDown={(event) => {
                         if (!isEditingValue) return;
@@ -8577,9 +8700,10 @@ function spreadsheetCellCoordinates(address: string) {
   return { row: Number(match[2]) - 1, column };
 }
 
-function SpreadsheetViewer({ documentId, navigation, activeReferences, selectionMode, selectionTarget, onReplaceSelection, onAppendSelection, onNotify }: {
+function SpreadsheetViewer({ documentId, navigation, navigationRequest, activeReferences, selectionMode, selectionTarget, onReplaceSelection, onAppendSelection, onNotify }: {
   documentId: string;
   navigation?: ReactNode;
+  navigationRequest?: number;
   activeReferences: NonNullable<ExtractedValue['cellReferences']>;
   selectionMode: boolean;
   selectionTarget?: string;
@@ -8595,6 +8719,8 @@ function SpreadsheetViewer({ documentId, navigation, activeReferences, selection
   const [selection, setSelection] = useState<{ startRow: number; startColumn: number; endRow: number; endColumn: number } | null>(null);
   const [selecting, setSelecting] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const lastNavigationRequest = useRef(navigationRequest);
+  const pendingNavigation = useRef<{ documentId: string; reference: NonNullable<ExtractedValue['cellReferences']>[number] } | null>(null);
   const resizeRef = useRef<{ axis: 'rows' | 'columns'; index: number; start: number; size: number; pointerId: number } | null>(null);
   const rowHeight = 32;
   const columnWidth = 140;
@@ -8648,6 +8774,40 @@ function SpreadsheetViewer({ documentId, navigation, activeReferences, selection
   const sizes = sheetSizes[sheetIndex];
   const rowAxis = useMemo(() => spreadsheetAxis(sheet?.rowCount ?? 0, rowHeight, sizes?.rows ?? {}), [sheet, sizes]);
   const columnAxis = useMemo(() => spreadsheetAxis(sheet?.columnCount ?? 0, columnWidth, sizes?.columns ?? {}), [sheet, sizes]);
+  useEffect(() => {
+    if (lastNavigationRequest.current !== navigationRequest) {
+      lastNavigationRequest.current = navigationRequest;
+      pendingNavigation.current = activeReferences[0] ? { documentId, reference: activeReferences[0] } : null;
+    }
+    const pending = pendingNavigation.current;
+    if (!pending) return;
+    if (pending.documentId !== documentId) {
+      pendingNavigation.current = null;
+      return;
+    }
+    if (!metadata) return;
+    if (!metadata.sheets.some((candidate) => candidate.index === pending.reference.sheetIndex)) {
+      pendingNavigation.current = null;
+      return;
+    }
+    if (sheetIndex !== pending.reference.sheetIndex) {
+      setSheetIndex(pending.reference.sheetIndex);
+      return;
+    }
+    if (!sheet || sheet.index !== sheetIndex) return;
+    const element = scrollRef.current;
+    const start = spreadsheetCellCoordinates(pending.reference.startCell);
+    const end = spreadsheetCellCoordinates(pending.reference.endCell);
+    if (!element || !start || !end) {
+      pendingNavigation.current = null;
+      return;
+    }
+    const position = spreadsheetCenteredScroll(start, end, sheet.rowCount, sheet.columnCount, rowAxis, columnAxis, {
+      width: element.clientWidth, height: element.clientHeight,
+    });
+    pendingNavigation.current = null;
+    if (position) element.scrollTo({ ...position, behavior: 'smooth' });
+  }, [navigationRequest, activeReferences, documentId, metadata, sheetIndex, sheet, rowAxis, columnAxis]);
   const resize = (axis: 'rows' | 'columns', index: number, size: number) => {
     const minimum = axis === 'rows' ? 24 : 48;
     const nextSize = Math.max(minimum, Math.min(2000, Math.round(size)));
@@ -9267,7 +9427,7 @@ function PdfViewer({
   );
 }
 
-function TableValuePreview({ item, canEdit, onEdit }: { item: ExtractedValue; canEdit: boolean; onEdit: () => void }) {
+function TableValuePreview({ item, canEdit, onEdit, onSelectCell, highlightUnlocated = false }: { item: ExtractedValue; canEdit: boolean; onEdit: () => void; onSelectCell?: (rowIndex: number, column: string) => void; highlightUnlocated?: boolean }) {
   const rows = asTableRows(item.value);
   const columns = tableColumns(rows);
 
@@ -9302,9 +9462,14 @@ function TableValuePreview({ item, canEdit, onEdit }: { item: ExtractedValue; ca
             <tbody>
               {rows.map((row, rowIndex) => (
                 <tr key={rowIndex}>
-                  {columns.map((column) => (
-                    <td key={column}>{coerceValue(row[column] ?? '')}</td>
-                  ))}
+                  {columns.map((column) => {
+                    const unlocated = highlightUnlocated && isUnlocatedTableCell(row[column], item.cellLocations, rowIndex, column);
+                    return (
+                      <td key={column} className={unlocated ? 'unlocated-table-cell' : undefined} title={unlocated ? 'No source location' : undefined}>{onSelectCell
+                        ? <button type="button" className="value-link" aria-label={unlocated ? `${coerceValue(row[column])}, no source location` : undefined} onClick={() => onSelectCell(rowIndex, column)}>{coerceValue(row[column] ?? '') || '\u00a0'}</button>
+                        : coerceValue(row[column] ?? '')}</td>
+                    );
+                  })}
                 </tr>
               ))}
             </tbody>
@@ -9319,20 +9484,26 @@ function TableValuePreview({ item, canEdit, onEdit }: { item: ExtractedValue; ca
 
 function InlineTableEditor({
   rows,
+  locations,
   selectionTarget,
   selectingFromDocument,
   saving,
   onRowsChange,
+  onCellChange,
+  onRemoveRow,
   onSelectCell,
   onStopSelecting,
   onCancel,
   onSave,
 }: {
   rows: Record<string, unknown>[];
+  locations: NonNullable<ExtractedValue['cellLocations']>;
   selectionTarget: { rowIndex: number; column: string } | null;
   selectingFromDocument: boolean;
   saving: boolean;
   onRowsChange: (rows: Record<string, unknown>[]) => void;
+  onCellChange: (rowIndex: number, column: string) => void;
+  onRemoveRow: (rowIndex: number) => void;
   onSelectCell: (target: { rowIndex: number; column: string }) => void;
   onStopSelecting: () => void;
   onCancel: () => void;
@@ -9344,6 +9515,7 @@ function InlineTableEditor({
   function updateCell(rowIndex: number, column: string, value: string) {
     const next = [...rows];
     next[rowIndex] = { ...next[rowIndex], [column]: value };
+    onCellChange(rowIndex, column);
     onRowsChange(next);
   }
 
@@ -9387,10 +9559,14 @@ function InlineTableEditor({
               {rows.map((row, rowIndex) => (
                 <tr key={rowIndex}>
                   {editableColumns.map((column) => (
-                    <td key={column} className={selectionTarget?.rowIndex === rowIndex && selectionTarget.column === column ? 'source-selection-target' : undefined}>
+                    <td key={column} className={[
+                      isUnlocatedTableCell(row[column], locations, rowIndex, column) ? 'unlocated-table-cell' : '',
+                      selectionTarget?.rowIndex === rowIndex && selectionTarget.column === column ? 'source-selection-target' : '',
+                    ].filter(Boolean).join(' ') || undefined}>
                       <div className="editable-table-cell">
                         <input
-                          aria-label={`Row ${rowIndex + 1}, ${column}`}
+                          aria-label={`Row ${rowIndex + 1}, ${column}${isUnlocatedTableCell(row[column], locations, rowIndex, column) ? ', no source location' : ''}`}
+                          title={isUnlocatedTableCell(row[column], locations, rowIndex, column) ? 'No source location' : undefined}
                           value={coerceValue(row[column] ?? '')}
                           disabled={saving}
                           onFocus={() => onSelectCell({ rowIndex, column })}
@@ -9417,7 +9593,10 @@ function InlineTableEditor({
                       className="icon-button danger"
                       title="Remove row"
                       disabled={saving}
-                      onClick={() => onRowsChange(rows.filter((_, index) => index !== rowIndex))}
+                      onClick={() => {
+                        onRemoveRow(rowIndex);
+                        onRowsChange(rows.filter((_, index) => index !== rowIndex));
+                      }}
                     >
                       <Trash2 size={15} />
                     </button>

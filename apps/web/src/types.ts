@@ -42,7 +42,17 @@ export type ExtractedValue = {
   value: unknown;
   confidence?: number;
   needsReview?: boolean;
-  sourceEvidence?: Array<{ start: number; end: number; quote: string }>;
+  sourceEvidence?: Array<{ start: number; end: number; quote: string } | null>;
+  tableAudit?: {
+    scope: 'selected_chunks';
+    selectedChunks: number;
+    totalChunks: number;
+    auditedChunks: number;
+    identifiedRows: number;
+    extractedRows: number;
+    configuredColumns: number;
+    issues: Array<{ code: string; rowIndex?: number; columnKey?: string; chunkIndex?: number }>;
+  };
   contextEvidence?: Array<{
     columnKey: string;
     value: string | number | boolean;
@@ -52,7 +62,7 @@ export type ExtractedValue = {
   reviewCandidates?: Array<{
     value: unknown;
     confidence?: number;
-    evidence: { start: number; end: number; quote: string };
+    evidence: { start: number; end: number; quote: string } | null;
   }>;
   boundingBoxes?: Array<{
     page: number;
@@ -62,6 +72,12 @@ export type ExtractedValue = {
     height: number;
   }>;
   cellReferences?: Array<{ sheetIndex: number; sheetName: string; startCell: string; endCell: string }>;
+  cellLocations?: Array<{
+    rowIndex: number;
+    columnKey: string;
+    boundingBoxes?: NonNullable<ExtractedValue['boundingBoxes']>;
+    cellReferences?: NonNullable<ExtractedValue['cellReferences']>;
+  }>;
 };
 
 export type IncomingDocument = {

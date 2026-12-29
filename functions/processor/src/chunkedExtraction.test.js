@@ -135,13 +135,40 @@ test('groups scalar fields and extracts each table field in a separate retrieved
   assert.equal(result.values[3].value, 'B');
 });
 
-test('rejects fabricated evidence and closes the index', async () => {
+test('marks inline scalar values with fabricated evidence for review and closes the index', async () => {
   const index = fakeIndex([0]);
-  await assert.rejects(extractChunkedDocument({
+  const result = await extractChunkedDocument({
     text: 'Invoice A1', fields: [field], createIndex: index.create,
     extractChunk: async () => ({ values: [{ key: field.key, value: 'B2', evidence: 'B2' }], metrics }),
-  }), /not found/);
+  });
+  assert.equal(result.values[0].value, 'B2');
+  assert.equal(result.values[0].needsReview, true);
+  assert.deepEqual(result.values[0].sourceEvidence, [null]);
   assert.equal(index.wasClosed(), true);
+});
+
+test('prefers an evidenced duplicate scalar and retains unevidenced conflicting candidates', async () => {
+  const text = `${'x'.repeat(3996)} A1\nA1 B2`;
+  const result = await extractChunkedDocument({
+    text, fields: [field], createIndex: fakeIndex([0, 1]).create,
+    extractChunk: async (_, chunk) => ({
+      values: [{ key: field.key, value: chunk.index === 0 ? 'A1' : 'B2', evidence: chunk.index === 0 ? 'missing' : 'B2' }],
+      metrics,
+    }),
+  });
+  assert.equal(result.values[0].needsReview, true);
+  assert.equal(result.values[0].reviewCandidates[0].evidence, null);
+  assert.equal(result.values[0].reviewCandidates[1].evidence.quote, 'B2');
+
+  const duplicate = await extractChunkedDocument({
+    text, fields: [field], createIndex: fakeIndex([0, 1]).create,
+    extractChunk: async (_, chunk) => ({
+      values: [{ key: field.key, value: 'A1', evidence: chunk.index === 0 ? 'missing' : 'A1' }],
+      metrics,
+    }),
+  });
+  assert.equal(duplicate.values[0].needsReview, undefined);
+  assert.equal(duplicate.values[0].sourceEvidence[0].quote, 'A1');
 });
 
 test('reports both extraction and index cleanup failures', async () => {
@@ -408,4 +435,249 @@ test('rejects invalid batch sizes before creating an index', async () => {
       extractChunk: async () => ({}),
     }), /batch size must be an integer between 1 and 16/);
   }
+});
+
+test('two-pass mode extracts without evidence and then locates scalar and row evidence', async () => {
+  const text = 'Invoice number: A12\n| Item | Qty |\n| --- | --- |\n| Pen | 1 |\n| Ink | 2 |\n';
+  const calls = [];
+  const result = await extractChunkedDocument({
+    text,
+    fields: [field, { key: 'items', label: 'Items', type: 'table' }],
+    createIndex: fakeIndex([0]).create,
+    extractChunk: async (operation) => operation.type === 'table'
+      ? { value: [{ value: { item: 'Pen' } }, { value: { item: 'Ink' } }], metrics }
+      : { values: [{ key: field.key, value: 'A12', confidence: 0.9 }], metrics },
+    extractEvidence: async (chunk, items) => {
+      calls.push(items.map((item) => item.type));
+      return {
+        evidence: items.map((item) => ({
+          id: item.id,
+          quote: item.type === 'scalar' ? 'Invoice number: A12' : `| ${item.value.item} | ${item.value.item === 'Pen' ? 1 : 2} |`,
+        })),
+        metrics,
+      };
+    },
+  });
+  assert.deepEqual(calls, [['scalar'], ['row', 'row']]);
+  const [scalar, table] = result.values;
+  assert.equal(scalar.sourceEvidence[0].quote, 'Invoice number: A12');
+  assert.deepEqual(table.sourceEvidence.map((evidence) => evidence.quote), ['| Pen | 1 |', '| Ink | 2 |']);
+  assert.ok(table.sourceEvidence[0].start < table.sourceEvidence[1].start);
+  assert.equal(result.metrics.totalTokens, 8);
+});
+
+test('two-pass mode retries invalid scalar evidence and accounts for both requests', async () => {
+  const calls = [];
+  const result = await extractChunkedDocument({
+    text: 'Invoice number: A12',
+    fields: [field],
+    createIndex: fakeIndex([0]).create,
+    extractChunk: async () => ({ values: [{ key: field.key, value: 'A12', confidence: 0.9 }], metrics }),
+    extractEvidence: async (chunk, items, correction) => {
+      calls.push(correction);
+      return { evidence: [{ id: items[0].id, quote: correction ? chunk.text : 'made up' }], metrics };
+    },
+  });
+  assert.deepEqual(calls, [false, true]);
+  assert.equal(result.values[0].sourceEvidence[0].quote, 'Invoice number: A12');
+  assert.equal(result.values[0].needsReview, undefined);
+  assert.equal(result.metrics.totalTokens, 6);
+});
+
+test('two-pass mode marks unresolved scalar evidence for review without fabricating a quote', async () => {
+  const logs = [];
+  let calls = 0;
+  const result = await extractChunkedDocument({
+    text: 'Invoice number: A12',
+    fields: [field],
+    createIndex: fakeIndex([0]).create,
+    log: (message) => logs.push(message),
+    extractChunk: async () => ({ values: [{ key: field.key, value: 'A12' }], metrics }),
+    extractEvidence: async () => { calls += 1; return { evidence: [], metrics }; },
+  });
+  assert.equal(calls, 2);
+  assert.equal(result.values[0].value, 'A12');
+  assert.equal(result.values[0].needsReview, true);
+  assert.deepEqual(result.values[0].sourceEvidence, [null]);
+  assert.ok(logs.some((message) => message.includes('requires review')));
+  assert.ok(logs.every((message) => !message.includes('A12')));
+});
+
+test('inline table evidence failures retain rows and flag unverified ordering', async () => {
+  const result = await extractChunkedDocument({
+    text: 'Pen\nInk',
+    fields: [{ key: 'items', label: 'Items', type: 'table' }],
+    createIndex: fakeIndex([0]).create,
+    extractChunk: async () => ({
+      value: [{ value: { name: 'Pen' }, evidence: 'missing' }, { value: { name: 'Ink' }, evidence: 'Ink' }],
+      metrics,
+    }),
+  });
+  assert.deepEqual(result.values[0].value, [{ name: 'Pen' }, { name: 'Ink' }]);
+  assert.deepEqual(result.values[0].sourceEvidence, [null, null]);
+  assert.deepEqual(result.values[0].tableAudit.issues, [
+    { code: 'evidence_unavailable', rowIndex: 0 },
+    { code: 'evidence_unavailable', rowIndex: 1 },
+    { code: 'audit_unavailable' },
+  ]);
+});
+
+test('audits table rows and columns without changing extracted values', async () => {
+  const text = '| Pen | 1 |\n| Ink | 2 |\n| Ink | 2 |\n';
+  const table = { key: 'items', label: 'Items', type: 'table', columns: [{ key: 'name' }, { key: 'qty' }] };
+  const result = await extractChunkedDocument({
+    text, fields: [table], createIndex: fakeIndex([0]).create,
+    extractChunk: async () => ({ value: [{ value: { name: 'Pen', qty: 9 } }, { value: { name: 'Ink', qty: 2 } }], metrics }),
+    extractEvidence: async () => ({ evidence: [{ id: 'r0', quote: '| Pen | 1 |' }, { id: 'r1', quote: '| Ink | 2 |' }], metrics }),
+    auditTable: async () => ({
+      uncertain: false,
+      rows: [
+        { quote: '| Pen | 1 |', cells: [{ key: 'name', quote: 'Pen', columnIndex: 0 }, { key: 'qty', quote: '1', columnIndex: 1 }] },
+        { quote: '| Ink | 2 |', cells: [{ key: 'name', quote: 'Ink', columnIndex: 0 }, { key: 'qty', quote: '2', columnIndex: 1 }] },
+        { quote: '| Ink | 2 |', cells: [{ key: 'name', quote: 'Ink', columnIndex: 0 }, { key: 'qty', quote: '2', columnIndex: 1 }] },
+      ], metrics,
+    }),
+  });
+  assert.deepEqual(result.values[0].value, [{ name: 'Pen', qty: 9 }, { name: 'Ink', qty: 2 }]);
+  assert.deepEqual(result.values[0].tableAudit.issues, [
+    { code: 'cell_mismatch', rowIndex: 0, columnKey: 'qty' },
+    { code: 'possible_missing_row', chunkIndex: 0 },
+  ]);
+  assert.equal(result.values[0].tableAudit.scope, 'selected_chunks');
+  assert.equal(result.values[0].tableAudit.identifiedRows, 3);
+  assert.equal(result.values[0].tableAudit.extractedRows, 2);
+  assert.equal(result.values[0].tableAudit.configuredColumns, 2);
+});
+
+test('keeps table values when evidence identifiers are missing or duplicated', async () => {
+  for (const evidence of [
+    [{ id: 'r0', quote: 'Pen' }],
+    [{ id: 'r0', quote: 'Pen' }, { id: 'r0', quote: 'Ink' }],
+    [{ id: 'r0', quote: 'Pen' }, { id: 'r1', quote: 'Ink' }, { id: 'extra', quote: 'Ink' }],
+  ]) {
+    const result = await extractChunkedDocument({
+      text: 'Pen\nInk', fields: [{ key: 'items', label: 'Items', type: 'table', columns: [{ key: 'name' }] }],
+      createIndex: fakeIndex([0]).create,
+      extractChunk: async () => ({ value: [{ value: { name: 'Pen' } }, { value: { name: 'Ink' } }], metrics }),
+      extractEvidence: async () => ({ evidence, metrics }),
+      auditTable: async () => ({ uncertain: true, rows: [], metrics }),
+    });
+    assert.deepEqual(result.values[0].value, [{ name: 'Pen' }, { name: 'Ink' }]);
+    assert.deepEqual(result.values[0].sourceEvidence, [null, null]);
+    assert.equal(result.values[0].tableAudit.issues.filter((issue) => issue.code === 'evidence_unavailable').length, 2);
+  }
+});
+
+test('accepts a verifiable blank and flags ambiguous blank cells', async () => {
+  for (const [text, cells, expected] of [
+    ['| Pen |  |', [{ key: 'name', quote: 'Pen', columnIndex: 0 }, { key: 'qty', quote: '', columnIndex: 1 }], []],
+    ['Pen quantity', [{ key: 'name', quote: 'Pen' }, { key: 'qty', quote: '' }], [{ code: 'column_unverified', rowIndex: 0, columnKey: 'qty' }]],
+  ]) {
+    const result = await extractChunkedDocument({
+      text, fields: [{ key: 'items', label: 'Items', type: 'table', columns: [{ key: 'name' }, { key: 'qty' }] }],
+      createIndex: fakeIndex([0]).create,
+      extractChunk: async () => ({ value: [{ value: { name: 'Pen', qty: '' } }], metrics }),
+      extractEvidence: async () => ({ evidence: [{ id: 'r0', quote: text }], metrics }),
+      auditTable: async () => ({ uncertain: false, rows: [{ quote: text, cells }], metrics }),
+    });
+    assert.deepEqual(result.values[0].tableAudit.issues, expected);
+  }
+});
+
+test('flags cell evidence missing from the row quote and markdown rows omitted by the audit', async () => {
+  const result = await extractChunkedDocument({
+    text: '| Pen | 1 |\n| Ink | 2 |',
+    fields: [{ key: 'items', label: 'Items', type: 'table', columns: [{ key: 'name' }, { key: 'qty' }] }],
+    createIndex: fakeIndex([0]).create,
+    extractChunk: async () => ({ value: [{ value: { name: 'Pen', qty: 1 } }], metrics }),
+    extractEvidence: async () => ({ evidence: [{ id: 'r0', quote: 'Pen' }], metrics }),
+    auditTable: async () => ({ uncertain: false, rows: [{
+      quote: '| Pen | 1 |',
+      cells: [{ key: 'name', quote: 'Pen', columnIndex: 0 }, { key: 'qty', quote: '1', columnIndex: 1 }],
+    }], metrics }),
+  });
+  assert.deepEqual(result.values[0].tableAudit.issues, [
+    { code: 'evidence_unavailable', rowIndex: 0, columnKey: 'qty' },
+    { code: 'audit_indeterminate', chunkIndex: 0 },
+  ]);
+});
+
+test('accepts separately evidenced document context without requiring it in the row quote', async () => {
+  const text = 'Client: ACME\nTrade: BUY';
+  const result = await extractChunkedDocument({
+    text,
+    fields: [{ key: 'trades', label: 'Trades', type: 'table', columns: [{ key: 'client' }, { key: 'trade' }] }],
+    createIndex: fakeIndex([0]).create,
+    extractChunk: async () => ({ value: [{ value: { client: '', trade: 'BUY' } }], metrics }),
+    extractTableContext: async () => ({ candidates: [{ key: 'client', value: 'ACME', evidence: 'Client: ACME' }], metrics }),
+    extractEvidence: async () => ({ evidence: [{ id: 'r0', quote: 'Trade: BUY' }], metrics }),
+    auditTable: async () => ({ uncertain: false, rows: [{
+      quote: 'Trade: BUY', cells: [{ key: 'trade', quote: 'BUY' }],
+    }], metrics }),
+  });
+  assert.deepEqual(result.values[0].value, [{ client: 'ACME', trade: 'BUY' }]);
+  assert.deepEqual(result.values[0].tableAudit.issues, []);
+});
+
+test('rejects fabricated source cells and tracks metered audit failures', async () => {
+  const result = await extractChunkedDocument({
+    text: 'Pen', fields: [{ key: 'items', label: 'Items', type: 'table', columns: [{ key: 'name' }] }],
+    createIndex: fakeIndex([0]).create,
+    extractChunk: async () => ({ value: [{ value: { name: 'Pen' } }], metrics }),
+    extractEvidence: async () => ({ evidence: [{ id: 'r0', quote: 'Pen' }], metrics }),
+    auditTable: async () => ({ uncertain: false, rows: [{ quote: 'Pen', cells: [{ key: 'name', quote: 'Invented' }] }], metrics }),
+  });
+  assert.deepEqual(result.values[0].tableAudit.issues, [
+    { code: 'audit_indeterminate', chunkIndex: 0, rowIndex: 0 },
+    { code: 'column_unverified', rowIndex: 0, columnKey: 'name' },
+  ]);
+  const failure = new Error('invalid response');
+  failure.processingMetrics = metrics;
+  const failed = await extractChunkedDocument({
+    text: 'Pen', fields: [{ key: 'items', label: 'Items', type: 'table', columns: [{ key: 'name' }] }],
+    createIndex: fakeIndex([0]).create,
+    extractChunk: async () => ({ value: [{ value: { name: 'Pen' } }], metrics }),
+    extractEvidence: async () => { throw failure; },
+    auditTable: async () => { throw failure; },
+  });
+  assert.equal(failed.metrics.totalTokens, 6);
+  assert.deepEqual(failed.values[0].value, [{ name: 'Pen' }]);
+  assert.deepEqual(failed.values[0].tableAudit.issues.map((issue) => issue.code), ['evidence_unavailable', 'audit_unavailable']);
+});
+
+test('audits selected chunks with no extracted rows and flags failed audits', async () => {
+  const text = `${'x'.repeat(3999)}\n| Pen |\n`;
+  const audited = [];
+  const result = await extractChunkedDocument({
+    text, fields: [{ key: 'items', label: 'Items', type: 'table', columns: [{ key: 'name' }] }],
+    createIndex: fakeIndex([0]).create,
+    extractChunk: async () => ({ value: [], metrics }),
+    extractEvidence: async () => { throw new Error('not called'); },
+    auditTable: async (_, chunk) => {
+      audited.push(chunk.index);
+      if (chunk.index === 0) throw new Error('provider failed');
+      return { uncertain: false, rows: [{ quote: '| Pen |', cells: [{ key: 'name', quote: 'Pen' }] }], metrics };
+    },
+  });
+  assert.deepEqual(audited, [0, 1]);
+  assert.deepEqual(result.values[0].value, []);
+  assert.deepEqual(result.values[0].tableAudit.issues, [
+    { code: 'audit_unavailable', chunkIndex: 0 },
+    { code: 'possible_missing_row', chunkIndex: 1 },
+  ]);
+});
+
+test('reports uncertainty for other Markdown tables and ambiguous OCR rather than claiming completeness', async () => {
+  const text = '| Name |\n| --- |\n| Pen |\n\n| Other |\n| --- |\n| Ink |';
+  const result = await extractChunkedDocument({
+    text, fields: [{ key: 'items', label: 'Items', type: 'table', columns: [{ key: 'name' }] }],
+    createIndex: fakeIndex([0]).create,
+    extractChunk: async () => ({ value: [{ value: { name: 'Pen' } }], metrics }),
+    extractEvidence: async () => ({ evidence: [{ id: 'r0', quote: '| Pen |' }], metrics }),
+    auditTable: async () => ({ uncertain: true, rows: [{
+      quote: '| Pen |', cells: [{ key: 'name', quote: 'Pen', columnIndex: 0 }],
+    }], metrics }),
+  });
+  assert.ok(result.values[0].tableAudit.issues.some((issue) => issue.code === 'audit_indeterminate'));
+  assert.ok(!result.values[0].tableAudit.issues.some((issue) => issue.code === 'possible_missing_row'));
 });

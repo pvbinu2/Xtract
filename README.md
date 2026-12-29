@@ -99,6 +99,15 @@ edge of a row heading to resize it. The resize handles also support arrow keys.
 Sizes are kept separately for each sheet while the viewer is open; they do not
 change the source workbook.
 
+On the validation page, edit an entity to enable workbook selection. Select a
+cell or drag across a range, choose **Replace** or **Append**, then save the
+entity. For table fields, edit the table and select the target cell first.
+
+In the workbook viewer, drag the right edge of a column heading or the bottom
+edge of a row heading to resize it. The resize handles also support arrow keys.
+Sizes are kept separately for each sheet while the viewer is open; they do not
+change the source workbook.
+
 ### Real-time Document Status
 
 Document status changes are broadcast through the self-hosted ASP.NET Core SignalR service in `services/realtime`. Docker Compose exposes the hub at `http://127.0.0.1:5080/hubs/documents`. The hub validates the same JWT issued by the API and accepts backend broadcasts through a separately protected internal endpoint.
@@ -165,6 +174,23 @@ The optional `elements` array contains normalized Docling provenance coordinates
 
 Bounding-box generation is independent of the selected model input mode. If a PDF has no usable embedded text layer and no Docling coordinates, the processor automatically runs Tesseract TSV to obtain word-level coordinates, including when the model processes the PDF directly.
 
+Extracted table fields retain their existing row values and may also contain `cellLocations`, for example:
+
+```json
+{
+  "value": [{"description": "Widget", "quantity": 2}],
+  "cellLocations": [
+    {"rowIndex": 0, "columnKey": "description", "boundingBoxes": [{"page": 0, "x": 0.1, "y": 0.2, "width": 0.15, "height": 0.02}]}
+  ]
+}
+```
+
+PDF boxes surround matched source text, not the physical cell boundary; when a value is part of a larger PDF text fragment, the box can include the surrounding text. `page` is zero-based, and coordinates are normalized to page dimensions from the top left. Spreadsheet locations use `cellReferences` with sheet index/name and start/end cell addresses instead of boxes. Locations are best-effort: row and evidence context is preferred, but cells may match anywhere in the document, including when evidence is unavailable. Exact matches are preferred over equivalent dollar amounts with or without a `$` symbol and matches within larger text fragments. Multiple cells can share a location; if equally preferred matches remain ambiguous, the first source occurrence is used and may not be the intended one. Missing matches remain unlocated, and finding a location does not clear review flags. Select a table cell in validation or model testing to highlight its location. Editing a cell clears its old location unless source text is selected again. JSON exports and structured downstream payloads include this metadata; the key-value downstream format is unchanged. Reprocess older documents to generate locations.
+
+On the validation page, non-empty table cells without a cell-level PDF box or spreadsheet reference are shown in amber text. This means their source location is unavailable, not necessarily that the value is incorrect. The highlight updates as values and locations are edited.
+
+In spreadsheet validation, selecting a located value opens its worksheet and centers its first source reference when possible.
+
 The mock downstream API includes a **Docling Markdown** tab that can send a test PDF to a Docling target URL, show rendered markdown, and download the markdown output.
 
 ### Reclassification and Reprocessing
@@ -209,6 +235,37 @@ For end-to-end Service Bus processing, classification, storage, and Docling mark
 ```bash
 docker compose up -d mongo azurite servicebus-sql servicebus-emulator qdrant docling-markdown
 ```
+
+Azurite stores local blobs, queues, and tables in the `azurite-data` Docker
+volume. Container restarts and ordinary `docker compose down` preserve this
+volume; `docker compose down -v`, volume removal, or resetting Docker's data
+deletes it. Back up the volume if the data is important.
+
+If upgrading from a Compose configuration without `--location /data`, migrate
+the existing Azurite data **before recreating** the container. Stop dependent
+applications first, then run these commands from the repository directory. The
+backup directory must not already exist. The copy into the volume refuses to
+run if the volume is not empty; in that case, inspect and back up both data
+sets before deciding how to proceed.
+
+```bash
+(
+set -e
+mkdir azurite-backup
+AZURITE_VOLUME=$(docker inspect xtract-azurite --format '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Name}}{{end}}{{end}}')
+test -n "$AZURITE_VOLUME"
+docker compose stop azurite
+docker cp xtract-azurite:/opt/azurite/. ./azurite-backup
+docker run --rm -v "$(pwd)/azurite-backup:/backup:ro" \
+  -v "$AZURITE_VOLUME:/data" --entrypoint sh mcr.microsoft.com/azure-storage/azurite:3.34.0 -c \
+  'test -z "$(ls -A /data)" || { echo "Azurite volume is not empty; migration stopped." >&2; exit 1; }; test -f /backup/__azurite_db_blob__.json || { echo "Old Azurite database not found; migration stopped." >&2; exit 1; }; find /backup -maxdepth 1 \( -name "__azurite_db_*" -o -name "__blobstorage__" -o -name "__queuestorage__" \) -exec sh -c '"'"'cp -a "$@" /data/'"'"' sh {} +'
+docker compose up -d --no-deps azurite
+)
+```
+
+If any command fails, do not recreate the old container until the data has
+been inspected. Keep the backup until the migrated containers and blobs have
+been verified.
 
 Azurite stores local blobs, queues, and tables in the `azurite-data` Docker
 volume. Container restarts and ordinary `docker compose down` preserve this
@@ -318,6 +375,7 @@ Document processing always runs through the Azure Function worker and Service Bu
 ### Large-document extraction
 
 Under **Configuration → Processing**, enable **Chunked extraction** to use hybrid vector and keyword retrieval for OCR and Markdown text at or above the configured character threshold (24,000 by default). Smaller documents retain the existing extraction path; direct PDF processing and spreadsheets are not chunked. Reprocess existing documents to prepare complete text. Scalar fields are extracted together, and each table is searched separately using its description and column names/descriptions. Extraction runs on the retrieved chunks and their immediate neighbors; rows in chunks not retrieved may be missed. Conflicting scalar values must be reviewed before validation.
+Under **Configuration → Processing**, enable **Chunked extraction** to use hybrid vector and keyword retrieval for OCR and Markdown text at or above the configured character threshold (24,000 by default). Smaller documents retain the existing extraction path; direct PDF processing and spreadsheets are not chunked. Reprocess existing documents to prepare complete text. Scalar fields are extracted together, and each table is searched separately using its description and column names/descriptions. Extraction runs on the retrieved chunks and their immediate neighbors; rows in chunks not retrieved may be missed. Conflicting scalar values must be reviewed before validation.
 
 On the validation page, select a conflicting candidate to save it with its source evidence, or edit the value manually. Selecting a candidate clears any previous page highlight.
 
@@ -326,6 +384,12 @@ The validation page shows **Chunked** or **Standard** after extraction. Document
 Chunked extraction uses the configured embedding provider and can increase processing time, model calls, and cost. Document text is sent to that provider to generate embeddings. Choose an in-memory vector index or the configured Qdrant service. Qdrant stores temporary vectors and identifiers, not raw chunk text; vectors can still be sensitive. Temporary collections are removed after processing, and collections left by interrupted workers are removed on a subsequent chunked Qdrant run after 24 hours. An embedding or vector-service failure marks the document as failed rather than silently switching strategies.
 
 Chunked extraction groups all selected scalar fields into one extraction request per chunk; each table field is extracted in its own separate pass over retrieved chunks and their immediate neighbors. Scalar fields share chunk retrieval and fallback scanning, while each field retains its own evidence and conflict review. Set **Chunk extraction batch size** to control parallel chunk requests per extraction pass (1–16, default 2); 1 preserves sequential processing. Passes are processed sequentially, and the limit applies independently to each active document and Function host. Higher values can increase concurrent provider requests and rate limiting; document-level extraction concurrency remains a separate setting.
+
+**Two-pass evidence extraction** (on by default under Configuration → Processing) removes per-row and per-value evidence from the first extraction request to keep output small for large templates and tables. After all values are extracted, a second pass sends each chunk's extracted values with that same chunk and asks for exact source quotes, which are validated against the chunk and used for `sourceEvidence`, conflict candidates, and bounding boxes. Rows keep chunk and model order. Missing or invalid scalar quotes are retried once; if still invalid, the value is retained without evidence and must be reviewed before validation. For table rows, missing or invalid evidence produces a non-blocking warning, preserves the extracted values, and leaves a `null` placeholder in `sourceEvidence` to maintain row alignment. Turn the setting off to request evidence inline during extraction; scalar values with invalid inline evidence also require review.
+
+With inline evidence, invalid table quotes also leave `null` evidence and a warning; subsequent rows in the same chunk are flagged because their source order can no longer be verified. No independent table audit is run in inline mode.
+
+In two-pass mode, an independent AI-assisted table audit checks selected chunks, including those with no extracted rows, for possible missing rows and discrepancies in configured columns. It records non-blocking issues in `tableAudit` and shows them on the validation page; it does not add or replace extracted values. Missing evidence, ambiguous blanks, unsupported column mapping, and failed checks are flagged rather than assumed correct. Markdown rows omitted by the audit also make the result uncertain. The audit scans only the table's selected chunks, so it cannot establish document-wide completeness; AI and OCR may also make the audit inaccurate. Review the source before validating. The audit adds model calls, processing time, and cost. Editing a table clears its previous audit because it no longer describes the edited values.
 
 For tables with missing cells, chunked extraction also searches the first chunk and the table's selected chunks for explicitly identified document-wide values, such as a contract's client name. A single supported value may fill blank cells in the matching column; existing cells are never overwritten, and conflicts found in those chunks or in extracted rows prevent filling. The table's `contextEvidence` records the source quote and filled row indexes separately from row evidence. This assumes one contract per file and uses AI to judge scope, so review the results. Because the scan is limited to selected chunks, it can miss conflicts elsewhere. The context pass adds model calls and cost.
 
@@ -355,6 +419,7 @@ An optional second argument sets the blob name. Uploading directly through Stora
 
 ### Production messaging infrastructure
 
+Deploy `infra/messaging.bicep` into the resource group containing the existing storage account. Supply the storage account name, globally unique Service Bus namespace name, and the API and Function App managed-identity principal IDs. The module creates the required `trigger`, `processing`, `train`, and `eventgrid-deadletter` blob containers with public access disabled, a Premium namespace, seven queues, managed-identity RBAC, and an Event Grid system topic filtered to committed blobs in the `trigger` container. It also grants the Function App identity the storage roles required for identity-based host storage and the blob trigger; Storage Account Contributor includes access to account keys.
 Deploy `infra/messaging.bicep` into the resource group containing the existing storage account. Supply the storage account name, globally unique Service Bus namespace name, and the API and Function App managed-identity principal IDs. The module creates the required `trigger`, `processing`, `train`, and `eventgrid-deadletter` blob containers with public access disabled, a Premium namespace, seven queues, managed-identity RBAC, and an Event Grid system topic filtered to committed blobs in the `trigger` container. It also grants the Function App identity the storage roles required for identity-based host storage and the blob trigger; Storage Account Contributor includes access to account keys.
 
 Set `AZURE_USE_MANAGED_IDENTITY=true`, `AZURE_STORAGE_ACCOUNT_NAME=<storage-account>`, and `SERVICE_BUS_FULLY_QUALIFIED_NAMESPACE=<namespace>.servicebus.windows.net` on both the API and Function App. For a user-assigned identity, also set `AZURE_CLIENT_ID` to its client ID; omit it for a system-assigned identity. The identity needs Blob Storage and Service Bus data-plane roles.
@@ -412,6 +477,7 @@ http://docling-markdown:7072/api/extract-markdown
 - When using Ollama from Docker Compose, set the app configuration's Ollama base URL to `http://host.docker.internal:11434`. The `xtract-apps` service also defaults `OLLAMA_MODEL=llama3.2` and `OLLAMA_EMBEDDING_MODEL=qwen3-embedding:4b`.
 - If no OpenAI key is configured, the app falls back to deterministic mock values for local UI testing.
 - Classification mode is configured in the application: **Vector** selects Qdrant's top result, **LLM** sends all eligible document types to the model, and **RAG** sends the configured top-K vector-retrieved types to the model. When the complete text exceeds the embedding model's input window, Vector and RAG search every chunk, combine all retrieved eligible types, and use the LLM to choose among them. Long text is summarized in sections before the final LLM decision; this incurs additional model calls and cost. Complete text is prepared independently of the chunked-extraction setting, and older incomplete artifacts are regenerated for classification. Large-document classification requires a configured LLM; if candidates do not fit its context, processing fails rather than silently dropping types.
+- **Auto** searches vectors first. For documents that fit the embedding window, it selects the best eligible type directly when its score is above 90% and at least 20 percentage points above the next distinct eligible type, or when no second eligible type exists. Otherwise it uses the RAG flow and its top-K setting. If the optional low-confidence fallback is enabled and triggered, all eligible types are sent to the LLM instead. Large documents always use the existing chunked RAG/LLM flow. If the search cannot establish whether a second eligible type exists, Auto uses RAG rather than assuming there is none.
 - **Auto** searches vectors first. For documents that fit the embedding window, it selects the best eligible type directly when its score is above 90% and at least 20 percentage points above the next distinct eligible type, or when no second eligible type exists. Otherwise it uses the RAG flow and its top-K setting. If the optional low-confidence fallback is enabled and triggered, all eligible types are sent to the LLM instead. Large documents always use the existing chunked RAG/LLM flow. If the search cannot establish whether a second eligible type exists, Auto uses RAG rather than assuming there is none.
 - Optional classifier tuning env vars include `CLASSIFIER_EMBED_TEXT_LIMIT=6000`, `CLASSIFIER_TRAIN_CHUNKS_PER_DOCUMENT=6`, and `CLASSIFIER_QUERY_CHUNKS_PER_DOCUMENT=3`.
 - OpenAI requests retry rate-limit and transient errors automatically. Use `OPENAI_MAX_RETRIES=8` to tune retry attempts.
