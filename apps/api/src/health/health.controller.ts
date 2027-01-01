@@ -1,4 +1,4 @@
-import { Controller, Get } from '@nestjs/common';
+import { Controller, Get, Post } from '@nestjs/common';
 import { Roles } from '../auth/auth.decorators';
 import { HealthService } from './health.service';
 
@@ -10,5 +10,11 @@ export class HealthController {
   @Roles('admin')
   check() {
     return this.healthService.checkAll();
+  }
+
+  @Post('storage-containers')
+  @Roles('admin')
+  createStorageContainers() {
+    return this.healthService.createStorageContainers();
   }
 }

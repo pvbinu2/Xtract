@@ -1,9 +1,10 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, ServiceUnavailableException } from '@nestjs/common';
 import { InjectConnection } from '@nestjs/mongoose';
 import { BlobServiceClient } from '@azure/storage-blob';
 import { DefaultAzureCredential, ManagedIdentityCredential } from '@azure/identity';
 import { ServiceBusAdministrationClient, ServiceBusClient } from '@azure/service-bus';
 import { Connection } from 'mongoose';
+import { PROCESSING_CONTAINER, TRAIN_CONTAINER, TRIGGER_CONTAINER } from '@xtract/common';
 import { ConfigurationService } from '../configuration/configuration.service';
 
 export type HealthStatus = 'ready' | 'unavailable' | 'not_configured';
@@ -26,13 +27,7 @@ export class HealthService {
 
   async checkAll() {
     const configuration = await this.configurationService.get();
-    const useManagedIdentity = process.env.AZURE_USE_MANAGED_IDENTITY?.toLowerCase() === 'true';
-    const storageConnection = process.env.AZURE_STORAGE_CONNECTION_STRING ?? process.env.AzureWebJobsStorage;
-    const storageServiceUrl = process.env.AZURE_STORAGE_BLOB_SERVICE_URL
-      || (process.env.AZURE_STORAGE_ACCOUNT_NAME ? `https://${process.env.AZURE_STORAGE_ACCOUNT_NAME}.blob.core.windows.net` : undefined);
-    const storageClient = useManagedIdentity && storageServiceUrl
-      ? new BlobServiceClient(storageServiceUrl, this.managedIdentityCredential())
-      : (!useManagedIdentity && storageConnection ? BlobServiceClient.fromConnectionString(storageConnection) : undefined);
+    const storageClient = this.storageClient();
     const vectorDatabaseUrl = (configuration.vectorDatabaseEndpoint || process.env.QDRANT_URL || 'http://127.0.0.1:6333').replace(/\/$/, '');
     const vectorDatabaseHeaders = configuration.vectorDatabaseApiKey
       ? { 'api-key': configuration.vectorDatabaseApiKey }
@@ -78,7 +73,7 @@ export class HealthService {
           return 'Blob service is reachable.';
         }),
       );
-      for (const containerName of ['processing', 'train', 'trigger']) {
+      for (const containerName of [PROCESSING_CONTAINER, TRAIN_CONTAINER, TRIGGER_CONTAINER]) {
         checks.push(this.timed(`container-${containerName}`, `${containerName} container`, 'Storage', async () => {
           const container = storageClient.getContainerClient(containerName);
           if (!(await container.exists())) throw new Error('Container does not exist.');
@@ -100,6 +95,24 @@ export class HealthService {
       checkedAt: new Date().toISOString(),
       summary: { total: results.length, ready, unavailable, notConfigured },
       checks: results,
+    };
+  }
+
+  async createStorageContainers() {
+    const storageClient = this.storageClient();
+    if (!storageClient) {
+      throw new ServiceUnavailableException('Azure Blob Storage is not configured.');
+    }
+
+    const results = await Promise.all(
+      [PROCESSING_CONTAINER, TRAIN_CONTAINER, TRIGGER_CONTAINER].map(async (name) => ({
+        name,
+        created: (await storageClient.getContainerClient(name).createIfNotExists()).succeeded,
+      })),
+    );
+    return {
+      created: results.filter((result) => result.created).map((result) => result.name),
+      existing: results.filter((result) => !result.created).map((result) => result.name),
     };
   }
 
@@ -170,6 +183,16 @@ export class HealthService {
     return process.env.AZURE_CLIENT_ID
       ? new ManagedIdentityCredential(process.env.AZURE_CLIENT_ID)
       : new ManagedIdentityCredential();
+  }
+
+  private storageClient() {
+    const useManagedIdentity = process.env.AZURE_USE_MANAGED_IDENTITY?.toLowerCase() === 'true';
+    const storageConnection = process.env.AZURE_STORAGE_CONNECTION_STRING ?? process.env.AzureWebJobsStorage;
+    const storageServiceUrl = process.env.AZURE_STORAGE_BLOB_SERVICE_URL
+      || (process.env.AZURE_STORAGE_ACCOUNT_NAME ? `https://${process.env.AZURE_STORAGE_ACCOUNT_NAME}.blob.core.windows.net` : undefined);
+    return useManagedIdentity && storageServiceUrl
+      ? new BlobServiceClient(storageServiceUrl, this.managedIdentityCredential())
+      : (!useManagedIdentity && storageConnection ? BlobServiceClient.fromConnectionString(storageConnection) : undefined);
   }
 
   private aiCheck(configuration: Awaited<ReturnType<ConfigurationService['get']>>) {

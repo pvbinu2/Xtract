@@ -1431,6 +1431,13 @@ nav {
   margin-bottom: 2px;
 }
 
+.health-overview-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
 .health-overview-heading {
   display: flex;
   align-items: flex-start;

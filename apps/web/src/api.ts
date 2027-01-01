@@ -200,6 +200,8 @@ export const api = {
     }),
   me: () => request<AuthUser>('/auth/me'),
   getHealth: () => request<HealthCheckResult>('/health'),
+  createHealthStorageContainers: () =>
+    request<{ created: string[]; existing: string[] }>('/health/storage-containers', { method: 'POST' }),
   changePassword: (payload: { currentPassword: string; newPassword: string }) =>
     request<{ changed: boolean }>('/auth/change-password', {
       method: 'POST',

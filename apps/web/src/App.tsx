@@ -2750,6 +2750,10 @@ function HealthDashboard({
 }) {
   const [health, setHealth] = useState<HealthCheckResult | null>(null);
   const [checking, setChecking] = useState(true);
+  const [creatingContainers, setCreatingContainers] = useState(false);
+  const missingContainers = health?.checks.filter((check) => (
+    check.id.startsWith('container-') && check.status === 'unavailable' && check.detail === 'Container does not exist.'
+  )) ?? [];
   const groups: HealthCheckResult['checks'][number]['group'][] = [
     'Application',
     'Data',
@@ -2784,6 +2788,22 @@ function HealthDashboard({
     }
   }
 
+  async function createMissingContainers() {
+    setCreatingContainers(true);
+    try {
+      const result = await api.createHealthStorageContainers();
+      const createdMessage = result.created.length
+        ? `Created storage container(s): ${result.created.join(', ')}.`
+        : 'All required storage containers already exist.';
+      onNotify(createdMessage, 'success');
+      await refresh();
+    } catch (error) {
+      onNotify(error instanceof Error ? error.message : 'Failed to create storage containers.', 'error');
+    } finally {
+      setCreatingContainers(false);
+    }
+  }
+
   useEffect(() => {
     refresh();
   }, []);
@@ -2804,10 +2824,22 @@ function HealthDashboard({
               </p>
             </div>
           </div>
-          <button className="secondary-button compact" onClick={() => refresh()} disabled={checking}>
-            {checking ? <Loader2 size={16} className="spin" /> : <RefreshCw size={16} />}
-            Check now
-          </button>
+          <div className="health-overview-actions">
+            {missingContainers.length > 0 && (
+              <button
+                className="secondary-button compact"
+                onClick={() => createMissingContainers()}
+                disabled={checking || creatingContainers}
+              >
+                {creatingContainers ? <Loader2 size={16} className="spin" /> : <Plus size={16} />}
+                Create missing containers
+              </button>
+            )}
+            <button className="secondary-button compact" onClick={() => refresh()} disabled={checking || creatingContainers}>
+              {checking ? <Loader2 size={16} className="spin" /> : <RefreshCw size={16} />}
+              Check now
+            </button>
+          </div>
         </div>
         {health && (
           <div className="health-summary">
